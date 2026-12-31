@@ -12,7 +12,7 @@ Windows 有电脑安全管家，Linux 没有——那就自己做一个。
 **买了 VPS 却不知道下一步干什么？`tuxmend doctor` 先把机器上平时看不见的问题摊开，并告诉你下一步敲什么。**
 一个零依赖 Python 脚本，从新机初始化、打补丁、换源、时区主机名，到带两步确认的“点点点”操作面板和多机巡检，不用背命令、不用到处抄教程。
 
-> 仓库：<https://github.com/vplkos/tuxmend>。安装后命令是 `tuxmend`，脚本文件仍是 `linux_guardian.py`。当前版本 **0.6.0**。
+> 仓库：<https://github.com/vplkos/tuxmend>。安装后命令是 `tuxmend`，脚本文件仍是 `linux_guardian.py`。当前版本 **0.6.1**。
 
 ## 快速上手
 
@@ -31,19 +31,19 @@ sudo install -m 755 linux_guardian.py /usr/local/bin/tuxmend
 tuxmend doctor
 ```
 
-`doctor` 只读，不改任何配置。看懂结论后，再按提示决定要不要 `sudo tuxmend init --apply` 这类写操作。
+`doctor` 只读，不改任何配置。看懂结论后，可运行 `sudo tuxmend doctor -i`（或 `sudo tuxmend fix`）进入交互式逐项修复：改一项立刻刷新状态，剩下的可以自己选改不改。
 
 ## 长啥样
 
-**Web 安全操作面板**（`tuxmend web`，v0.6.0 提供一键体检 / 清理 / 打安全补丁 / 加速优化，默认两步确认：先预览 dry-run 计划，再二次确认执行；也可 `--readonly` 退回只读）：
+**Web 安全操作面板**（`tuxmend web`，v0.6.1 收成 5 个分类：体检与概览 / 系统维护 / 性能与基础 / 安全防护 / 运维扩展。默认两步确认：先预览 dry-run 计划，再二次确认执行；修完立刻刷新分数和清单。也可 `--readonly` 退回只读）：
 
-![tuxmend v0.6.0 安全操作面板](docs/web-panel.svg)
+![tuxmend v0.6.1 安全操作面板](docs/web-panel.svg)
 
-**终端一键体检**（`tuxmend doctor`，综合健康分 + 安全审计分 + 红黄绿 + 登录/暴破与更新/重启提醒，每条问题带可复制修复命令）：
+**终端交互式体检修复**（`tuxmend doctor` 仍只读；`sudo tuxmend doctor -i` 或 `sudo tuxmend fix` 按编号逐项处理，可跳过、可选择只装安全更新或全部更新）：
 
-![tuxmend doctor 一键体检](docs/doctor.svg)
+![tuxmend doctor 交互式逐项修复](docs/doctor.svg)
 
-> 上面两张图按 v0.6.0 的真实面板布局和 doctor 输出结构绘制。示例是一台典型 VPS：内存吃满被标红、163 个安全更新没打、SSH 还开着密码登录，并出现暴破来源——tuxmend 就是把这些平时看不见的问题摆到你面前，并告诉你下一步敲什么。
+> 上面两张图按 v0.6.1 的真实面板布局和交互修复流程绘制。示例是一台典型 VPS：内存吃满被标红、163 个安全更新没打、SSH 还开着密码登录，并出现暴破来源——tuxmend 就是把这些平时看不见的问题摆到你面前，并让你逐项决定改不改。
 
 ---
 
@@ -74,11 +74,12 @@ tuxmend doctor
 | `update` | 看待更新包清单、安全更新、是否需重启/锁/磁盘；默认只装安全补丁，`--all` 才做全部系统更新；可开关自动安全更新。**永不自动重启** | `--apply` `--all` `--auto on/off` `--json` |
 | `dns` | DNS 体检：nameserver 实测、识别 100.64/10 内网 DNS 被 Tailscale 吞掉的坑 | `--apply` `--servers` `--json` |
 | `disk` | 磁盘体检：容量/inode/journal/apt/docker 占用/大目录/SMART，只报不删 | `--json` |
-| `doctor` | 一键体检：红黄绿结论 + 每条可复制修复命令 | `--json` `--notify` |
+| `doctor` | 一键体检：红黄绿结论 + 每条可复制修复命令。`-i` 进入交互式逐项修复 | `--json` `--notify` `-i`/`--interactive` |
+| `fix` | 交互式逐项修复，等同 `doctor -i` | 无（非交互终端会直接退出） |
 | `logins` | 登录来源与 SSH 暴破检测，只读 | `--json` |
 | `startup` | 开机自启服务清单与禁用建议；核心服务禁止禁用 | `disable`/`enable`，`--apply` `--json` |
 | `notify` | 告警推送：Webhook / Telegram / 企业微信 | `show`/`set`/`test` |
-| `web` | 新手“点点点”操作面板：快捷大按钮、notify/fleet 表单、时区主机名、换源；默认 `127.0.0.1:8765` + token；`--readonly` 退回只读 | `--host` `--port` `--token` `--readonly` `--show-token` |
+| `web` | 5 分类操作面板：体检清单可逐项预览/跳过，修完自动刷新；默认 `127.0.0.1:8765` + token；`--readonly` 退回只读 | `--host` `--port` `--token` `--readonly` `--show-token` |
 | `fleet` | 用 SSH 密钥批量巡检你自己的多台机器 | `list`/`add`/`remove`/`check`，`--name` `--host` `--user` `--port` `--identity` `--config` `--json` |
 | `ports` | 本机监听端口巡检；可选扫描自己机器的开放端口 | `--scan` `--ports` `--i-own-it` `--json` |
 | `sg` | 云安全组引导；不带 `--port` 时只打印通用原则 | `--provider` `--port` `--proto` `--source` `--json` |
@@ -97,7 +98,7 @@ tuxmend doctor
 2. `tuxmend init` 看初始化计划，确认后 `sudo tuxmend init --apply`
 3. `tuxmend update` 看补丁；确认后 `sudo tuxmend update --apply`（只装安全更新，不会自动重启）
 4. `tuxmend dns` / `tuxmend disk` / `tuxmend ports` 逐项体检
-5. `tuxmend doctor` 看总评和下一步命令
+5. `tuxmend doctor` 看总评；要动手就 `sudo tuxmend doctor -i` 或打开 `sudo tuxmend web`
 6. 机器多了再用 `tuxmend fleet` + `tuxmend web`
 
 ## 命令说明
@@ -159,6 +160,21 @@ sudo tuxmend dns --apply --servers 223.5.5.5,119.29.29.29
 - `systemd-resolved` 在跑时走 `resolvectl`；`resolv.conf` 是 NetworkManager 或其他软链时拒绝直改。
 - 改前备份，改后实测解析，失败自动回滚。
 
+### `doctor` / `fix` — 只读体检与交互式逐项修复
+
+```bash
+tuxmend doctor
+tuxmend doctor --json
+sudo tuxmend doctor -i
+sudo tuxmend fix
+```
+
+- 不带参数的 `tuxmend doctor`、`--json`、以及非 TTY（脚本/cron/CI）始终只读、不交互，不会卡住。
+- `-i` / `--interactive` 或 `tuxmend fix` 进入交互循环：先体检，再按编号处理剩余红黄项。`s <编号>` 跳过，`r` 重新体检，`q` 退出。
+- `[可交互修复]` 会先出 dry-run 预览，再问 `确认执行？[y/N]`（默认 N）。更新可选「仅装安全更新 / 安装全部更新 / 取消」。
+- `[仅引导·防锁死]` 只给步骤，不自动改 SSH、防火墙、高危端口。
+- 非 root 只能预览。非交互终端运行 `-i`/`fix` 会友好退出，不会挂起。
+
 ### `web` — 安全可控操作面板
 
 ```bash
@@ -170,7 +186,8 @@ tuxmend web --show-token
 
 - 默认只监听 `127.0.0.1:8765`，不直接暴露到公网；远程看请走 SSH 隧道或 Tailscale 等内网通道。
 - **始终需要 token**。未传 `--token` 时从本机 token 文件读取或自动生成：普通用户是 `~/.config/tuxmend/web.token`，root 是 `/var/lib/tuxmend/web.token`，权限 `0600`。token **不会**写进 systemd unit 或命令行。`--show-token` 可再查看。
-- 首页顶部保留健康评分，下面是一排新手快捷大按钮：一键体检、一键清理、一键打安全补丁、一键加速优化。每次先弹出大白话预览，确认后再执行。
+- 顶部只有 5 个分类：**体检与概览**（默认）、**系统维护**、**性能与基础**、**安全防护**、**运维扩展**。
+- 体检与概览显示综合健康分、安全审计分、绿/黄/红计数，以及一键体检 / 一键清理 / 一键打安全补丁 / 一键加速优化。清单里可交互修复的项能点按钮走预览→确认→执行；也可点「暂不处理」跳过。任意分类里写操作成功后，分数和清单会立刻刷新。
 - 默认是带两步确认的操作面板：先预览 dry-run 计划，弹窗确认后才 `--apply`。可做清理、安全更新、全部更新、优化/还原、换源、时区/NTP/主机名、notify/fleet 表单、非核心自启服务开关、多机巡检。
 - 告警、多机都可以在面板里填表保存，不必手写 JSON。密钥只显示“已配置”。
 - 所有 POST 写接口都校验同源 Origin/Host 和 CSRF token，防止本机浏览器被恶意网页跨站触发。
@@ -399,6 +416,7 @@ SSH 密码登录不会被自动关掉。启用 ufw/firewalld 前会先放行探�
 - [x] fleet 多机管理 / ports 端口巡检与扫描 / sg 云安全组引导
 - [x] 面板快捷按钮、notify/fleet 表单、时区/主机名、测速换源
 - [x] 安全补丁与全部更新分流、自动安全更新开关、optimize 逐项与 Swap 保护、Docker 清理预览
+- [x] doctor 交互式逐项修复、Web 面板 5 分类与修完自动刷新
 
 ## License
 

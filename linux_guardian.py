@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 
 
 def run(cmd, timeout=15):
@@ -1313,6 +1313,30 @@ def do_update(apply=False, upgrade_all=False):
         result["applied"] = True
     result["reboot_after"] = reboot_required_info(pm)
     result["pending_after"] = update_check()["pending_updates"]
+    return result
+
+
+def do_apt_refresh(apply=False):
+    """刷新 APT 软件源索引。默认 dry-run；索引为空时 doctor/面板会先走这一步。"""
+    result = {"applied": False, "refused": False, "plan": ["apt-get update"],
+              "results": [], "error": None, "hint": None}
+    if pkg_manager() != "apt-get":
+        result.update(refused=True, error="当前不是 apt 系统，无需刷新 APT 索引")
+        return result
+    if not apply:
+        result["hint"] = "dry-run，未执行。确认后：sudo apt-get update"
+        return result
+    if os.geteuid() != 0:
+        result.update(refused=True, error="需要 root：sudo apt-get update")
+        return result
+    cmd = list(APT_NONINTERACTIVE) + ["apt-get", "update"]
+    code, out, err = run(cmd, timeout=300)
+    result["results"].append({"cmd": " ".join(cmd), "code": code,
+                              "output": (out or err)[-1000:]})
+    result["applied"] = code == 0
+    if code != 0:
+        result["error"] = f"apt-get update 失败（exit={code}）"
+    result["apt_lists_ready"] = not _apt_lists_uninitialized()
     return result
 
 
@@ -2625,6 +2649,349 @@ def print_doctor(r):
         if c.get("fix_cmd"):
             print(f"   修复：{c['fix_cmd']}")
     print(r["note"])
+    print(DOCTOR_INTERACTIVE_HINT)
+
+
+DOCTOR_INTERACTIVE_HINT = (
+    "运行 sudo tuxmend doctor -i（或 sudo tuxmend fix）进入交互式逐项修复，改一项立刻刷新状态"
+)
+# 测试可注入：可调用对象或字符串迭代器。None 表示读真实 stdin。
+_DOCTOR_TEST_INPUT = None
+
+
+def live_doctor():
+    """跑完整只读体检，供交互修复循环反复刷新。"""
+    return doctor(update=update_check(), dns=dns_check(), disk=disk_report())
+
+
+def classify_doctor_check(check):
+    """终端交互修复与 Web 面板共用：可交互修复 vs 仅引导·防锁死。"""
+    level = (check or {}).get("level")
+    if level == "green":
+        return {"kind": "ok", "action": None, "tag": "", "guide": False}
+    action = _web_safe_actions_for_check(check)
+    if action:
+        return {"kind": "fixable", "action": action, "tag": "[可交互修复]",
+                "guide": False}
+    return {"kind": "guide", "action": None, "tag": "[仅引导·防锁死]",
+            "guide": True}
+
+
+def interactive_issues(doc, skipped=None, include_startup=True):
+    """列出当前仍需处理的红/黄项；skipped 里的项仍返回但标成已跳过。"""
+    skipped = set(skipped or [])
+    items = []
+    for check in (doc or {}).get("checks") or []:
+        if check.get("level") == "green":
+            continue
+        info = classify_doctor_check(check)
+        key = str(check.get("name") or "")
+        items.append({
+            "key": key,
+            "check": check,
+            "kind": info["kind"],
+            "action": info["action"],
+            "tag": "[已跳过]" if key in skipped else info["tag"],
+            "skipped": key in skipped,
+        })
+    if include_startup and _systemd_running():
+        try:
+            report = startup_report()
+        except Exception:  # noqa: BLE001
+            report = {}
+        optional = [u for u in (report.get("units") or [])
+                    if u.get("class") == "optional"]
+        if optional:
+            key = "开机自启"
+            detail = (f"{len(optional)} 个非必要开机自启可考虑关闭："
+                      + ", ".join(u.get("unit") or "" for u in optional[:6]))
+            items.append({
+                "key": key,
+                "check": _check(key, "yellow", detail, "sudo tuxmend startup"),
+                "kind": "fixable",
+                "action": "startup",
+                "tag": "[已跳过]" if key in skipped else "[可交互修复]",
+                "skipped": key in skipped,
+                "units": optional,
+            })
+    return items
+
+
+def _doctor_input_fn(input_fn=None):
+    if input_fn is not None:
+        return input_fn
+    hook = _DOCTOR_TEST_INPUT
+    if hook is None:
+        return input
+    if callable(hook):
+        return hook
+    it = iter(hook)
+
+    def _next(_prompt=""):
+        return next(it)
+
+    return _next
+
+
+def _doctor_ask(prompt, input_fn):
+    try:
+        return str(input_fn(prompt) or "").strip()
+    except EOFError:
+        raise
+    except StopIteration:
+        raise EOFError("interactive input exhausted") from None
+
+
+def _print_interactive_header(doc, pending, skipped_n):
+    counts = doc.get("counts") or {}
+    print()
+    print(f"综合健康分 {doc.get('score')}/100（{doc.get('grade')} 级）"
+          f"  安全审计分 {doc.get('audit_score') if doc.get('audit_score') is not None else '未知'}/100")
+    print(f"绿 {counts.get('green', 0)} / 黄 {counts.get('yellow', 0)} / 红 {counts.get('red', 0)}"
+          f"  待处理 {pending} 项" + (f"  已跳过 {skipped_n} 项" if skipped_n else ""))
+    print(doc.get("conclusion") or "")
+
+
+def _print_interactive_menu(items, show_skipped=False):
+    visible = [it for it in items if show_skipped or not it.get("skipped")]
+    if not visible:
+        print("当前没有待处理项。可输入 r 重新体检，或 q 退出。")
+        return visible
+    print("待处理问题：")
+    for i, it in enumerate(visible, 1):
+        check = it["check"]
+        mark = {"green": "绿", "yellow": "黄", "red": "红"}.get(check.get("level"), "?")
+        print(f"  {i}. {it['tag']} [{mark}] {check.get('name')}：{check.get('detail')}")
+    return visible
+
+
+def _guide_lines(item):
+    check = item.get("check") or {}
+    name = check.get("name") or ""
+    lines = [
+        f"「{name}」有锁死或误操作风险，tuxmend 不会自动改。",
+        "请按下面步骤人工确认后再动手：",
+    ]
+    if check.get("fix_cmd"):
+        lines.append("建议命令：" + check["fix_cmd"])
+    if "SSH" in name:
+        lines += [
+            "1. 另开一个终端，确认密钥能登录：ssh -i <密钥> user@host",
+            "2. 备份：sudo cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak",
+            "3. 再改 PermitRootLogin / PasswordAuthentication，然后 sudo sshd -t",
+            "4. 确认无误后再 sudo systemctl reload ssh（或 sshd），旧会话先别断",
+        ]
+    elif "防火墙" in name or "暴露端口" in name:
+        lines += [
+            "1. 先确认当前 SSH 端口，安全组/防火墙必须先放行它",
+            "2. 高危端口优先改绑 127.0.0.1，或只对你的公网 IP 放行",
+            "3. 云安全组请到控制台按 tuxmend sg 的步骤改，tuxmend 不代改",
+        ]
+    elif name in ("内存", "系统负载"):
+        lines += [
+            "1. 先看谁在吃资源，不要盲目 kill",
+            "2. 确认是业务进程还是异常进程后再处理",
+        ]
+    elif "登录" in name or "暴破" in name:
+        lines += [
+            "1. 跑 sudo tuxmend logins 核对来源 IP",
+            "2. 确认不是自己的新出口后，再用 fail2ban 或安全组限源",
+        ]
+    else:
+        lines.append("请复制上方修复命令，确认影响后再手动执行。")
+    return lines
+
+
+def _interactive_preview_action(action, params=None):
+    if action == "apt_update":
+        plan = do_apt_refresh(apply=False)
+        return {"action": action, "title": "刷新 APT 软件源索引",
+                "plan": plan, "needs_root": True,
+                "plain": _plain_preview("准备执行 apt-get update，只刷新索引，不安装软件包。",
+                                        plan.get("plan") or [], plan.get("hint"))}
+    if action == "startup":
+        unit = (params or {}).get("unit")
+        return _web_preview_action("startup_disable", {"unit": unit})
+    return _web_preview_action(action, params or {})
+
+
+def _interactive_apply_action(action, params=None):
+    if action == "apt_update":
+        return do_apt_refresh(apply=True)
+    if action == "startup":
+        return do_startup("disable", (params or {}).get("unit"), apply=True)
+    return _web_apply_action(action, params or {})
+
+
+def _choose_update_mode(input_fn):
+    print("请选择更新方式：")
+    print("  [1] 仅装安全更新（推荐）")
+    print("  [2] 安装全部更新")
+    print("  [0] 取消")
+    choice = _doctor_ask("输入 1 / 2 / 0：", input_fn)
+    if choice == "1":
+        return "update"
+    if choice == "2":
+        return "update_all"
+    return None
+
+
+def _choose_startup_unit(item, input_fn):
+    units = item.get("units") or []
+    if not units:
+        print("当前没有可关闭的非必要自启服务。")
+        return None
+    print("可关闭的非必要开机自启：")
+    for i, unit in enumerate(units, 1):
+        print(f"  {i}. {unit.get('unit')}  {unit.get('advice') or ''}")
+    print("  0. 取消")
+    raw = _doctor_ask("选择要关闭的编号：", input_fn)
+    if raw in ("", "0"):
+        return None
+    if not raw.isdigit() or not (1 <= int(raw) <= len(units)):
+        print("编号无效，已取消。")
+        return None
+    return units[int(raw) - 1].get("unit")
+
+
+def _confirm_yes(input_fn):
+    ans = _doctor_ask("确认执行？[y/N] ", input_fn).lower()
+    return ans in ("y", "yes")
+
+
+def run_doctor_interactive(input_fn=None, doctor_fn=None, apply_fn=None,
+                           preview_fn=None, is_root=None, stdin_isatty=None):
+    """交互式逐项修复。plain doctor / --json / 非 TTY 不会走进这里。"""
+    doctor_fn = doctor_fn or live_doctor
+    preview_fn = preview_fn or _interactive_preview_action
+    apply_fn = apply_fn or _interactive_apply_action
+    if is_root is None:
+        is_root = os.geteuid() == 0
+    ask = _doctor_input_fn(input_fn)
+    skipped = set()
+    show_skipped = False
+    print("进入交互式逐项修复。plain 的 tuxmend doctor 仍然只读。")
+    try:
+        doc = doctor_fn()
+        while True:
+            items = interactive_issues(doc, skipped)
+            pending_items = [it for it in items if not it.get("skipped")]
+            skipped_n = sum(1 for it in items if it.get("skipped"))
+            _print_interactive_header(doc, len(pending_items), skipped_n)
+            visible = _print_interactive_menu(items, show_skipped=show_skipped)
+            if skipped_n and not show_skipped:
+                print("已跳过的项已隐藏。输入 u 可重新显示并恢复。")
+            print("输入编号处理该项，s <编号> 跳过，r 重新体检，u 显示/恢复已跳过，q 退出。")
+            raw = _doctor_ask("> ", ask)
+            if not raw:
+                continue
+            low = raw.lower()
+            if low in ("q", "quit", "exit"):
+                print("已退出交互修复。")
+                return 0
+            if low in ("r", "rescan"):
+                print("正在重新体检…")
+                doc = doctor_fn()
+                continue
+            if low in ("u", "unskip"):
+                if not skipped:
+                    print("当前没有已跳过的项。")
+                    continue
+                show_skipped = True
+                print("已跳过项：")
+                skipped_items = [it for it in items if it.get("skipped")]
+                for i, it in enumerate(skipped_items, 1):
+                    print(f"  {i}. {it['key']}")
+                pick = _doctor_ask("输入要恢复的编号（直接回车返回）：", ask)
+                if pick.isdigit() and 1 <= int(pick) <= len(skipped_items):
+                    skipped.discard(skipped_items[int(pick) - 1]["key"])
+                    print("已恢复该项。")
+                show_skipped = False
+                continue
+            if low.startswith("s ") or low.startswith("skip "):
+                num = low.split(None, 1)[1] if " " in low else ""
+                if not num.isdigit() or not (1 <= int(num) <= len(visible)):
+                    print("跳过失败：请用 s <编号>，编号来自当前列表。")
+                    continue
+                target = visible[int(num) - 1]
+                skipped.add(target["key"])
+                print(f"已跳过「{target['key']}」，本次会话不再列入待处理。")
+                continue
+            if not raw.isdigit() or not (1 <= int(raw) <= len(visible)):
+                print("无法识别的输入。请输入编号、s <编号>、r、u 或 q。")
+                continue
+            item = visible[int(raw) - 1]
+            if item.get("skipped"):
+                skipped.discard(item["key"])
+                print(f"已恢复「{item['key']}」。")
+                continue
+            if item.get("kind") != "fixable":
+                print()
+                for line in _guide_lines(item):
+                    print(line)
+                print("此项不会自动修改系统。处理完可输入 r 重新体检。")
+                continue
+
+            action = item.get("action")
+            params = {}
+            if action == "update":
+                chosen = _choose_update_mode(ask)
+                if not chosen:
+                    print("已取消更新。")
+                    continue
+                action = chosen
+            elif action == "startup":
+                unit = _choose_startup_unit(item, ask)
+                if not unit:
+                    print("已取消关闭自启。")
+                    continue
+                params["unit"] = unit
+
+            preview = preview_fn(action, params)
+            print()
+            print(preview.get("title") or action)
+            print(preview.get("plain") or preview.get("warning") or "")
+            if preview.get("warning"):
+                print("注意：" + preview["warning"])
+            if not is_root:
+                print("当前非 root，只能预览；执行修改请运行 sudo tuxmend doctor -i")
+                continue
+            if not _confirm_yes(ask):
+                print("已取消，未改系统。")
+                continue
+            before_score = doc.get("score")
+            before_audit = doc.get("audit_score")
+            before_pending = len(pending_items)
+            result = apply_fn(action, params)
+            if result.get("error") or result.get("refused"):
+                print("执行未完成：" + (result.get("error")
+                                      or "；".join(result.get("blockers") or [])
+                                      or "已拒绝"))
+            else:
+                print("已执行：" + (preview.get("title") or action))
+            print("正在重新体检…")
+            doc = doctor_fn()
+            after_items = [it for it in interactive_issues(doc, skipped)
+                           if not it.get("skipped")]
+            fixed = max(0, before_pending - len(after_items))
+            print(f"综合健康分 {before_score} → {doc.get('score')}，"
+                  f"安全审计分 {before_audit} → {doc.get('audit_score')}，"
+                  f"已修复 {fixed} 项，剩余 {len(after_items)} 项")
+    except EOFError:
+        print("输入结束，已退出交互修复。")
+        return 0
+    except KeyboardInterrupt:
+        print("\n已中断交互修复。")
+        return 0
+
+
+def doctor_interactive_allowed(stdin_isatty=None):
+    if _DOCTOR_TEST_INPUT is not None:
+        return True
+    if stdin_isatty is None:
+        stdin_isatty = sys.stdin.isatty()
+    return bool(stdin_isatty)
+
 
 # ================= ports / sg / fleet：端口体检 + 安全组引导 + 多机巡检 =================
 # 零依赖（仅标准库）。ports 只读（本地 ss + 可选 TCP connect 扫描，只扫自己的机器）；
@@ -4653,7 +5020,7 @@ _WEB_WRITE_ACTIONS = {
     "clean", "clean_docker", "update", "update_all", "optimize", "optimize_restore",
     "startup_disable", "startup_enable", "fleet_check", "fleet_add", "fleet_remove",
     "notify_save", "notify_test", "tz_set", "ntp_on", "hostname_set",
-    "mirror_set", "auto_update_on", "auto_update_off",
+    "mirror_set", "auto_update_on", "auto_update_off", "apt_update",
 }
 _WEB_USER_ACTIONS = {
     "fleet_check", "fleet_add", "fleet_remove", "notify_save", "notify_test",
@@ -4739,7 +5106,7 @@ def _web_safe_actions_for_check(check):
                    or "待更新 未知" in detail)
     if name == "系统更新" and level != "green":
         if apt_unknown:
-            return None
+            return "apt_update"
         if "自动安全更新未开启" in detail and "待更新" not in detail.split("；")[0]:
             return "auto_update_on" if systemd_ok else None
         return "update"
@@ -4946,6 +5313,13 @@ def _web_preview_action(action, params=None):
                 "plain": _plain_preview(plan.get("hint") or "准备调整自动安全更新。",
                                         plan.get("plan") or []),
                 "warning": "不会自动重启机器"}
+    if action == "apt_update":
+        plan = do_apt_refresh(apply=False)
+        return {"action": action, "title": "刷新 APT 软件源索引",
+                "plan": plan, "needs_root": True,
+                "plain": _plain_preview("准备执行 apt-get update，只刷新索引，不安装软件包。",
+                                        plan.get("plan") or [], plan.get("hint")),
+                "warning": "索引刷新前不能判断有多少安全补丁"}
     raise ValueError(f"不支持的操作：{action}")
 
 
@@ -4991,6 +5365,8 @@ def _web_apply_action(action, params=None):
         return do_auto_update(True, apply=True)
     if action == "auto_update_off":
         return do_auto_update(False, apply=True)
+    if action == "apt_update":
+        return do_apt_refresh(apply=True)
     raise ValueError(f"不支持的操作：{action}")
 
 
@@ -5007,6 +5383,11 @@ h1{font-size:22px;margin:0 0 4px}
 .tabs{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}
 .tabs button,.btn{background:var(--btn);color:var(--btntext);border:none;border-radius:8px;padding:8px 12px;font-size:13px;cursor:pointer}
 .tabs button.ghost,.btn.ghost{background:transparent;color:var(--text);border:1px solid var(--line)}
+.tabs button.active{background:var(--btn);color:var(--btntext);border-color:var(--btn)}
+.subcard{border:1px solid var(--line);border-radius:10px;padding:14px;margin:12px 0;background:var(--bg)}
+.counts{display:flex;gap:14px;margin:8px 0;font-size:14px}
+.skip{margin-left:8px}
+li.skipped{opacity:.65}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px}
 .score{font-size:48px;font-weight:700;line-height:1}
@@ -5056,12 +5437,19 @@ _WEB_JS = r"""
     if (text != null) n.textContent = text;
     return n;
   }
+  var skipped = {};
   function showTab(id){
     document.querySelectorAll('[data-panel]').forEach(function(p){ p.classList.toggle('hidden', p.getAttribute('data-panel') !== id); });
+    document.querySelectorAll('[data-tab]').forEach(function(btn){
+      var on = btn.getAttribute('data-tab') === id;
+      btn.classList.toggle('active', on);
+      btn.classList.toggle('ghost', !on);
+    });
   }
   document.querySelectorAll('[data-tab]').forEach(function(btn){
     btn.addEventListener('click', function(){ showTab(btn.getAttribute('data-tab')); });
   });
+  showTab('overview');
   var modal = document.getElementById('modal');
   var pending = null;
   function openModal(title, planText, confirmId){
@@ -5080,7 +5468,7 @@ _WEB_JS = r"""
     api('/api/apply', {method:'POST', body:{confirm_id: pending}}).then(function(r){
       document.getElementById('modal-plan').textContent = JSON.stringify(r, null, 2);
       pending = null;
-      refreshAll();
+      api('/api/doctor?refresh=1').then(refreshAll).catch(refreshAll);
     }).catch(function(e){ document.getElementById('modal-plan').textContent = '执行失败：' + e.message; });
   };
   function preview(action, params){
@@ -5136,21 +5524,40 @@ _WEB_JS = r"""
       document.getElementById('score').textContent = d.score == null ? '?' : d.score;
       document.getElementById('score').className = 'score ' + (d.level || 'yellow');
       document.getElementById('conclusion').textContent = d.conclusion || '';
+      var auditScore = document.getElementById('audit-score');
+      if (auditScore) auditScore.textContent = '安全审计分 ' + (d.audit_score == null ? '未知' : d.audit_score) + '/100';
+      var counts = d.counts || {};
+      var countsBox = document.getElementById('counts');
+      if (countsBox) countsBox.textContent = '绿 ' + (counts.green || 0) + ' / 黄 ' + (counts.yellow || 0) + ' / 红 ' + (counts.red || 0);
       fillList('checks', d.checks, function(ch){
         var li = el('li');
-        li.appendChild(el('strong', null, ch.name || ''));
+        var key = ch.name || '';
+        if (skipped[key]) li.className = 'skipped';
+        li.appendChild(el('strong', null, key));
         li.appendChild(document.createTextNode('：' + (ch.detail || '')));
         var aptHint = /软件源索引为空|尚未更新缓存/.test(ch.detail || '');
-        if (aptHint) li.appendChild(el('span', 'muted', ' 需先 apt update'));
-        var lockout = /SSH|防火墙/.test(ch.name || '');
-        if (ch.fix_cmd && (readonly || lockout || !ch.web_action || aptHint)) li.appendChild(el('code', null, ch.fix_cmd));
-        if (!readonly && ch.web_action){
+        if (aptHint) li.appendChild(el('span', 'muted', ' 将先刷新软件源索引'));
+        var lockout = /SSH|防火墙|暴露端口|内存|登录/.test(ch.name || '');
+        if (ch.level !== 'green'){
+          li.appendChild(el('span', 'muted', skipped[key] ? ' [已跳过]' : (ch.web_action ? ' [可交互修复]' : ' [仅引导·防锁死]')));
+        }
+        if (ch.fix_cmd && (readonly || lockout || !ch.web_action)) li.appendChild(el('code', null, ch.fix_cmd));
+        if (!readonly && ch.web_action && ch.level !== 'green' && !skipped[key]){
           var labels = {clean:'预览并清理', update:'预览并打安全补丁', optimize:'预览并优化',
                         ntp_on:'预览并开启 NTP', auto_update_on:'预览并开启自动更新',
+                        apt_update:'预览并刷新索引',
                         mirror_set:'预览并换源', tz_set:'预览并改时区'};
           var b = el('button', 'btn', labels[ch.web_action] || '预览并修复');
           b.onclick = function(){ preview(ch.web_action); };
           li.appendChild(b);
+        }
+        if (ch.level !== 'green'){
+          var skipBtn = el('button', 'btn ghost skip', skipped[key] ? '恢复处理' : '暂不处理');
+          skipBtn.onclick = function(){
+            if (skipped[key]) delete skipped[key]; else skipped[key] = true;
+            refreshAll();
+          };
+          li.appendChild(skipBtn);
         }
         return li;
       });
@@ -5269,15 +5676,31 @@ _WEB_JS = r"""
       var au = document.getElementById('auto-update-sum');
       if (au) au.textContent = ((c.auto_update||{}).detail) || '';
       var unknown = c.pending_updates == null || c.apt_lists_ready === false;
-      document.querySelectorAll('[data-panel="update"] [data-action="update"], [data-panel="update"] [data-action="update_all"]').forEach(function(btn){
+      document.querySelectorAll('[data-section="update"] [data-action="update"], [data-section="update"] [data-action="update_all"]').forEach(function(btn){
         btn.style.display = unknown ? 'none' : '';
       });
+      var aptBtn = document.getElementById('apt-refresh');
+      if (aptBtn) aptBtn.style.display = unknown ? '' : 'none';
     }).catch(function(){});
     api('/api/clean').then(function(d){
       var dk = document.getElementById('docker-sum');
       if (!dk) return;
       var info = d.docker || {};
       dk.textContent = info.available ? ('Docker 悬空镜像 ' + (info.dangling_count||0) + ' 个，构建缓存可单独清理') : (info.note || '');
+    }).catch(function(){});
+    api('/api/ports').then(function(d){
+      var box = document.getElementById('ports-sum');
+      if (!box) return;
+      var high = d.high_risk || [];
+      var fw = d.firewall || {};
+      var lines = [];
+      lines.push('防火墙：' + (fw.detail || '未知'));
+      if (high.length){
+        lines.push('高危暴露：' + high.map(function(r){ return (r.port||'') + '/' + (r.proto||''); }).join(', '));
+      } else {
+        lines.push('未发现公网高危监听');
+      }
+      box.textContent = lines.join('；');
     }).catch(function(){});
     api('/api/logins').then(function(d){
       var box = document.getElementById('login-sum');
@@ -5333,17 +5756,24 @@ def _web_render_home(doc, mon, ports, session=None):
         ch = dict(ch)
         if action:
             ch["web_action"] = action
-        lockout = ("SSH" in str(ch.get("name") or "")) or ("防火墙" in str(ch.get("name") or ""))
+        name = str(ch.get("name") or "")
+        lockout = any(k in name for k in ("SSH", "防火墙", "暴露端口", "内存", "登录"))
         apt_hint = ("软件源索引为空" in str(ch.get("detail") or "")
                     or "尚未更新缓存" in str(ch.get("detail") or ""))
-        show_cmd = ch.get("fix_cmd") and (lockout or not action or session.get("readonly") or apt_hint)
+        show_cmd = ch.get("fix_cmd") and (lockout or not action or session.get("readonly"))
         fix = f"<code>{esc(ch.get('fix_cmd'))}</code>" if show_cmd else ""
-        hint = ' <span class="muted">需先 apt update</span>' if apt_hint else ""
+        hint = ' <span class="muted">将先刷新软件源索引</span>' if apt_hint else ""
+        tag = ""
+        skip = ""
+        if ch.get("level") != "green":
+            tag = (' <span class="muted">[可交互修复]</span>' if action
+                   else ' <span class="muted">[仅引导·防锁死]</span>')
+            skip = '<button class="btn ghost skip" type="button">暂不处理</button>'
         btn = ""
-        if action and not session.get("readonly"):
+        if action and not session.get("readonly") and ch.get("level") != "green":
             btn = f'<button class="btn" data-action="{esc(action)}" type="button">预览并处理</button>'
         checks_html.append(
-            f'<li><strong>{esc(ch.get("name"))}</strong>：{esc(ch.get("detail"))}{hint}{fix}{btn}</li>')
+            f'<li><strong>{esc(ch.get("name"))}</strong>：{esc(ch.get("detail"))}{hint}{tag}{fix}{btn}{skip}</li>')
     mem = mon.get("memory") or {}
     mem_pct = _web_pct(mem.get("used_percent"))
     readonly = "1" if session.get("readonly") else "0"
@@ -5368,70 +5798,32 @@ def _web_render_home(doc, mon, ports, session=None):
 <h1>tuxmend 安全操作面板</h1>
 <div class="sub">{esc(mon.get("host"))} · {esc(mon.get("os"))} · 默认只监听本机，写操作需两步确认</div>
 {readonly_banner}{root_banner}
+<div class="tabs">
+<button class="active" data-tab="overview" type="button">体检与概览</button>
+<button class="ghost" data-tab="maintain" type="button">系统维护</button>
+<button class="ghost" data-tab="perf" type="button">性能与基础</button>
+<button class="ghost" data-tab="security" type="button">安全防护</button>
+<button class="ghost" data-tab="ops" type="button">运维扩展</button>
+</div>
+<section class="card" data-panel="overview">
+<h2>体检与概览</h2>
+<div><span id="score" class="score {level}">{esc(doc.get("score", "?"))}</span><small>/100 综合健康分</small></div>
+<div class="muted" id="audit-score">安全审计分 {esc(doc.get("audit_score") if doc.get("audit_score") is not None else "未知")}/100</div>
+<div class="counts muted" id="counts">绿 {esc((doc.get("counts") or {}).get("green", 0))} / 黄 {esc((doc.get("counts") or {}).get("yellow", 0))} / 红 {esc((doc.get("counts") or {}).get("red", 0))}</div>
+<div id="conclusion">{esc(doc.get("conclusion"))}</div>
 <div class="quick ops">
 <button class="btn" id="quick-doctor" type="button">一键体检</button>
 <button class="btn" data-action="clean" type="button">一键清理</button>
 <button class="btn" data-action="update" type="button">一键打安全补丁</button>
 <button class="btn" data-action="optimize" type="button">一键加速优化</button>
 </div>
-<div class="tabs">
-<button data-tab="doctor" type="button">体检</button>
-<button class="ghost" data-tab="clean" type="button">清理</button>
-<button class="ghost" data-tab="update" type="button">补丁</button>
-<button class="ghost" data-tab="optimize" type="button">优化</button>
-<button class="ghost" data-tab="settings" type="button">设置</button>
-<button class="ghost" data-tab="mirror" type="button">换源</button>
-<button class="ghost" data-tab="notify" type="button">告警</button>
-<button class="ghost" data-tab="startup" type="button">自启</button>
-<button class="ghost" data-tab="fleet" type="button">多机</button>
-<button class="ghost" data-tab="logins" type="button">登录</button>
-<button class="ghost" data-tab="audit" type="button">审计</button>
-</div>
-<section class="card" data-panel="doctor">
-<div><span id="score" class="score {level}">{esc(doc.get("score", "?"))}</span><small>/100 综合健康分</small></div>
-<div class="muted">安全审计分 {esc(doc.get("audit_score") if doc.get("audit_score") is not None else "未知")}/100</div>
-<div id="conclusion">{esc(doc.get("conclusion"))}</div>
 <p><button class="btn" id="refresh" type="button">刷新体检</button></p>
 <ul class="checks" id="checks">{''.join(checks_html)}</ul>
 </section>
-<section class="card hidden" data-panel="clean">
-<h2>清理中心</h2>
-<p id="clean-sum" class="muted"></p>
-<div id="clean-plan"></div>
-<p id="docker-sum" class="muted"></p>
-<p class="ops"><button class="btn" data-action="clean" type="button">预览并清理</button>
-<button class="btn ghost" data-action="clean_docker" type="button">预览并清理 Docker 缓存</button></p>
-</section>
-<section class="card hidden" data-panel="update">
-<h2>安全补丁</h2>
-<p id="update-sum" class="muted"></p>
-<p id="update-pkgs" class="muted"></p>
-<p id="auto-update-sum" class="muted"></p>
-<p class="ops"><button class="btn" data-action="update" type="button">预览并安装安全更新</button></p>
-<p class="ops"><label class="inline"><input id="update-all-confirm" type="checkbox"> 我知道全部系统更新可能短暂重启服务</label>
-<button class="btn ghost" data-action="update_all" type="button">预览并全部更新</button></p>
-<p class="ops"><button class="btn" data-action="auto_update_on" type="button">开启自动安全更新</button>
-<button class="btn ghost" data-action="auto_update_off" type="button">关闭自动安全更新</button></p>
-</section>
-<section class="card hidden" data-panel="optimize">
-<h2>系统优化</h2>
-<div id="optimize-items"></div>
-<p class="ops"><button class="btn" data-action="optimize" type="button">预览并应用所选</button>
-<button class="btn ghost" data-action="optimize_restore" type="button">预览并全部还原</button></p>
-</section>
-<section class="card hidden" data-panel="settings">
-<h2>基础设置</h2>
-<p id="settings-sum" class="muted"></p>
-<label>时区</label>
-<select id="tz-select"></select>
-<p class="ops"><button class="btn" data-action="tz_set" type="button">预览并改时区</button>
-<button class="btn ghost" data-action="ntp_on" type="button">预览并开启 NTP</button></p>
-<label>主机名</label>
-<input id="hostname-input" type="text" maxlength="253">
-<p class="ops"><button class="btn" data-action="hostname_set" type="button">预览并改主机名</button></p>
-</section>
-<section class="card hidden" data-panel="mirror">
-<h2>测速换源</h2>
+<section class="card hidden" data-panel="maintain">
+<h2>系统维护</h2>
+<div class="subcard" data-section="mirror">
+<h3>测速换源</h3>
 <p id="mirror-sum" class="muted"></p>
 <label>镜像</label>
 <select id="mirror-select">
@@ -5443,9 +5835,74 @@ def _web_render_home(doc, mon, ports, session=None):
 </select>
 <p class="ops"><button class="btn" id="mirror-test" type="button">测速</button>
 <button class="btn" data-action="mirror_set" type="button">预览并换源</button></p>
+</div>
+<div class="subcard" data-section="update">
+<h3>软件更新与自动安全更新</h3>
+<p id="update-sum" class="muted"></p>
+<p id="update-pkgs" class="muted"></p>
+<p id="auto-update-sum" class="muted"></p>
+<p class="ops"><button class="btn" id="apt-refresh" data-action="apt_update" type="button" style="display:none">预览并刷新软件源索引</button></p>
+<p class="ops"><button class="btn" data-action="update" type="button">预览并安装安全更新</button></p>
+<p class="ops"><label class="inline"><input id="update-all-confirm" type="checkbox"> 我知道全部系统更新可能短暂重启服务</label>
+<button class="btn ghost" data-action="update_all" type="button">预览并全部更新</button></p>
+<p class="ops"><button class="btn" data-action="auto_update_on" type="button">开启自动安全更新</button>
+<button class="btn ghost" data-action="auto_update_off" type="button">关闭自动安全更新</button></p>
+</div>
+<div class="subcard" data-section="clean">
+<h3>垃圾与 Docker 清理</h3>
+<p id="clean-sum" class="muted"></p>
+<div id="clean-plan"></div>
+<p id="docker-sum" class="muted"></p>
+<p class="ops"><button class="btn" data-action="clean" type="button">预览并清理</button>
+<button class="btn ghost" data-action="clean_docker" type="button">预览并清理 Docker 缓存</button></p>
+</div>
 </section>
-<section class="card hidden" data-panel="notify">
-<h2>告警推送</h2>
+<section class="card hidden" data-panel="perf">
+<h2>性能与基础</h2>
+<div class="subcard" data-section="optimize">
+<h3>系统加速优化与还原</h3>
+<div id="optimize-items"></div>
+<p class="ops"><button class="btn" data-action="optimize" type="button">预览并应用所选</button>
+<button class="btn ghost" data-action="optimize_restore" type="button">预览并全部还原</button></p>
+</div>
+<div class="subcard" data-section="startup">
+<h3>开机自启管理</h3>
+<p id="startup-note" class="muted"></p>
+<div id="startup-units"></div>
+</div>
+<div class="subcard" data-section="settings">
+<h3>基础设置</h3>
+<p id="settings-sum" class="muted"></p>
+<label>时区</label>
+<select id="tz-select"></select>
+<p class="ops"><button class="btn" data-action="tz_set" type="button">预览并改时区</button>
+<button class="btn ghost" data-action="ntp_on" type="button">预览并开启 NTP</button></p>
+<label>主机名</label>
+<input id="hostname-input" type="text" maxlength="253">
+<p class="ops"><button class="btn" data-action="hostname_set" type="button">预览并改主机名</button></p>
+</div>
+</section>
+<section class="card hidden" data-panel="security">
+<h2>安全防护</h2>
+<div class="subcard" data-section="ports">
+<h3>高危暴露端口与防火墙状态</h3>
+<p id="ports-sum" class="muted"></p>
+<p class="muted">防火墙启用请先确认 SSH 端口已放行。可复制：sudo tuxmend init --apply</p>
+</div>
+<div class="subcard" data-section="logins">
+<h3>登录与 SSH 暴破检测</h3>
+<p id="login-sum" class="muted"></p>
+</div>
+<div class="subcard" data-section="ssh-guide">
+<h3>SSH 防锁死加固引导</h3>
+<p class="muted">SSH 密码登录关闭、防火墙重置不会在网页里一键执行，请按下面命令手动确认。</p>
+<code>先确认密钥能登录，再改 /etc/ssh/sshd_config：PermitRootLogin prohibit-password、PasswordAuthentication no，然后 sudo sshd -t &amp;&amp; sudo systemctl reload ssh</code>
+</div>
+</section>
+<section class="card hidden" data-panel="ops">
+<h2>运维扩展</h2>
+<div class="subcard" data-section="notify">
+<h3>告警推送配置与测试</h3>
 <p id="notify-status" class="muted"></p>
 <label>Webhook HTTPS 地址</label>
 <input id="notify-webhook" type="url" placeholder="https://example.com/hook">
@@ -5457,14 +5914,9 @@ def _web_render_home(doc, mon, ports, session=None):
 <input id="notify-tg-chat" type="text">
 <p class="ops"><button class="btn" data-action="notify_save" type="button">保存配置</button>
 <button class="btn ghost" data-action="notify_test" type="button">发送测试消息</button></p>
-</section>
-<section class="card hidden" data-panel="startup">
-<h2>开机自启</h2>
-<p id="startup-note" class="muted"></p>
-<div id="startup-units"></div>
-</section>
-<section class="card hidden" data-panel="fleet">
-<h2>多机巡检</h2>
+</div>
+<div class="subcard" data-section="fleet">
+<h3>多机巡检</h3>
 <div id="fleet-hosts"></div>
 <label>别名</label><input id="fleet-name" type="text">
 <label>主机</label><input id="fleet-host" type="text">
@@ -5473,15 +5925,11 @@ def _web_render_home(doc, mon, ports, session=None):
 <label>密钥路径</label><input id="fleet-identity" type="text">
 <p class="ops"><button class="btn" data-action="fleet_add" type="button">预览并新增主机</button>
 <button class="btn" id="fleet-refresh" type="button">立即巡检</button></p>
-</section>
-<section class="card hidden" data-panel="logins">
-<h2>登录与暴破</h2>
-<p id="login-sum" class="muted"></p>
-<p class="muted">SSH 密码登录关闭、防火墙重置不会在网页里一键执行，请按体检里的命令手动确认。</p>
-</section>
-<section class="card hidden" data-panel="audit">
-<h2>最近操作</h2>
+</div>
+<div class="subcard" data-section="audit">
+<h3>操作审计日志</h3>
 <div id="audit-log"></div>
+</div>
 </section>
 <p class="muted">内存已用 {esc(mem_pct if mem_pct is not None else "未知")}%。SSH 加固和防火墙重置只提供可复制命令，避免锁死。</p>
 </div>
@@ -5647,8 +6095,13 @@ class _TuxmendWebHandler(http.server.BaseHTTPRequestHandler):
             elif path == "/api/monitor":
                 self._send_json(200, monitor())
             elif path == "/api/ports":
-                ports = listening_ports()
-                self._send_json(200, {"ports": ports, "count": len(ports)})
+                report = ports_report()
+                report["ports"] = report.get("listening") or []
+                report["count"] = report.get("listening_count") or 0
+                fw = next((i for i in (audit().get("items") or [])
+                           if "防火墙" in str(i.get("item") or "")), None)
+                report["firewall"] = fw
+                self._send_json(200, report)
             elif path == "/api/audit":
                 self._send_json(200, audit())
             elif path == "/api/clean":
@@ -6951,6 +7404,7 @@ def main(argv=None):
                             ("dns", "检查/修复 DNS（默认只读）"),
                             ("disk", "磁盘体检（只读）"),
                             ("doctor", "一键体检红黄绿"),
+                            ("fix", "交互式逐项修复（等同 doctor -i）"),
                             ("logins", "登录来源与 SSH 暴破检测（只读）"),
                             ("startup", "开机自启服务清单与禁用建议"),
                             ("notify", "告警推送配置与测试"),
@@ -6979,6 +7433,9 @@ def main(argv=None):
                            help="开启或关闭定期自动安全补丁")
         if name in ("doctor", "check"):
             p.add_argument("--notify", action="store_true", help="发现红灯时按 notify 配置推送摘要")
+        if name == "doctor":
+            p.add_argument("-i", "--interactive", action="store_true",
+                           help="交互式逐项修复；plain doctor / --json 仍只读")
         if name == "dns":
             p.add_argument("--servers", help="逗号分隔，如 223.5.5.5,119.29.29.29")
         if name == "web":
@@ -7125,7 +7582,15 @@ def main(argv=None):
             print(json.dumps(r, ensure_ascii=False, indent=2))
         else:
             print_disk(r)
-    elif args.cmd == "doctor":
+    elif args.cmd in ("doctor", "fix"):
+        interactive = args.cmd == "fix" or getattr(args, "interactive", False)
+        if interactive and not args.json:
+            if not doctor_interactive_allowed():
+                print("当前不是交互终端，无法进入逐项修复，以免脚本/定时任务卡住。")
+                print("请在终端运行：sudo tuxmend doctor -i    或    sudo tuxmend fix")
+                print("只读体检请继续用：tuxmend doctor")
+                return 2
+            return run_doctor_interactive()
         r = doctor(update=update_check(), dns=dns_check(), disk=disk_report())
         if args.json:
             print(json.dumps(r, ensure_ascii=False, indent=2))
