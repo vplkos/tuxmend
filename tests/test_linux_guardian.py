@@ -1620,3 +1620,131 @@ def test_install_sh_syntax():
     text = script.read_text(encoding="utf-8")
     assert text.startswith("#!/usr/bin/env sh\n")
     assert "set -eu" in text
+
+
+def _run_install_sh(install_dir, extra_env=None, extra_args=None):
+    import os
+    import subprocess
+
+    root = Path(__file__).resolve().parent.parent
+    env = os.environ.copy()
+    env["TUXMEND_INSTALL_DIR"] = str(install_dir)
+    env["TUXMEND_SOURCE"] = str(root / "linux_guardian.py")
+    env["NONINTERACTIVE"] = "1"
+    if extra_env:
+        env.update(extra_env)
+    cmd = ["sh", str(root / "install.sh")]
+    if extra_args:
+        cmd.extend(extra_args)
+    return subprocess.run(cmd, capture_output=True, text=True, env=env)
+
+
+def _uninstall_fixture(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".config" / "tuxmend").mkdir(parents=True)
+    unit_dir = tmp_path / "units"
+    unit_dir.mkdir()
+    binary = tmp_path / "bin" / "tuxmend"
+    binary.parent.mkdir()
+    binary.write_text("# tuxmend（Linux 安全管家）\n", encoding="utf-8")
+    sysctl_file = tmp_path / "99-tuxmend.conf"
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    log_file = tmp_path / "tuxmend.log"
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(lg, "_systemd_running", lambda: False)
+    kw = dict(home=str(home), binary=str(binary), unit_dir=str(unit_dir),
+              sysctl_file=str(sysctl_file), state_dir=str(state_dir),
+              log_file=str(log_file))
+    return binary, kw
+
+
+def test_install_sh_creates_tmd_alias(tmp_path):
+    import os
+    import subprocess
+
+    result = _run_install_sh(tmp_path)
+    assert result.returncode == 0, result.stderr + result.stdout
+    tuxmend = tmp_path / "tuxmend"
+    alias = tmp_path / "tmd"
+    assert tuxmend.is_file()
+    assert alias.is_symlink()
+    assert os.readlink(alias) == "tuxmend"
+    assert "Alias: tmd -> tuxmend" in result.stdout
+    assert "卸载：sudo tmd uninstall --apply" in result.stdout
+    assert str(tuxmend) in result.stdout
+    version = subprocess.run([str(alias), "--version"], capture_output=True, text=True)
+    assert version.returncode == 0, version.stderr
+    assert version.stdout.strip() == "0.6.1"
+
+
+def test_install_sh_skips_unrelated_tmd(tmp_path):
+    alien = tmp_path / "tmd"
+    alien.write_text("#!/bin/sh\necho unrelated-tmd\n", encoding="utf-8")
+    result = _run_install_sh(tmp_path)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert (tmp_path / "tuxmend").is_file()
+    assert alien.is_file() and not alien.is_symlink()
+    assert alien.read_text(encoding="utf-8") == "#!/bin/sh\necho unrelated-tmd\n"
+    assert "skipping tmd alias" in result.stdout
+
+
+def test_install_sh_skips_service_when_disabled_or_noninteractive(tmp_path):
+    prompt = "是否顺便安装 systemd 常驻服务"
+
+    disabled = _run_install_sh(tmp_path / "no-service", extra_env={"TUXMEND_SERVICE": "no"})
+    assert disabled.returncode == 0, disabled.stderr + disabled.stdout
+    assert (tmp_path / "no-service" / "tuxmend").is_file()
+    assert prompt not in disabled.stdout and prompt not in disabled.stderr
+    assert "Skipping systemd service." in disabled.stdout
+
+    flagged = _run_install_sh(tmp_path / "flag-no", extra_args=["--no-service"])
+    assert flagged.returncode == 0, flagged.stderr + flagged.stdout
+    assert prompt not in flagged.stdout and prompt not in flagged.stderr
+    assert "Skipping systemd service." in flagged.stdout
+
+    quiet = _run_install_sh(
+        tmp_path / "noninteractive",
+        extra_env={"TUXMEND_SERVICE": "", "NONINTERACTIVE": "1", "CI": "true"})
+    assert quiet.returncode == 0, quiet.stderr + quiet.stdout
+    assert (tmp_path / "noninteractive" / "tuxmend").is_file()
+    assert prompt not in quiet.stdout and prompt not in quiet.stderr
+    assert "systemd service installed." not in quiet.stdout
+
+
+def test_uninstall_removes_tmd_alias(tmp_path, monkeypatch):
+    binary, kw = _uninstall_fixture(tmp_path, monkeypatch)
+    alias = binary.parent / "tmd"
+    alias.symlink_to("tuxmend")
+    plan = lg.do_uninstall(apply=False, **kw)
+    assert plan["applied"] is False
+    assert alias.is_symlink()
+    assert any(e["path"] == str(alias) and e.get("ours") for e in plan["plan"]["entries"])
+    result = lg.do_uninstall(apply=True, **kw)
+    assert not alias.exists() and not alias.is_symlink()
+    assert not binary.exists()
+    assert any(x.get("code") == 0 and str(alias) in (x.get("step") or "")
+               for x in result["results"])
+
+
+def test_uninstall_refuses_unrelated_tmd(tmp_path, monkeypatch):
+    binary, kw = _uninstall_fixture(tmp_path, monkeypatch)
+    alien = binary.parent / "tmd"
+    alien.write_text("#!/bin/sh\necho unrelated-tmd\n", encoding="utf-8")
+    other = binary.parent / "other-tmd"
+    other.write_text("other\n", encoding="utf-8")
+    plan = lg.do_uninstall(apply=False, **kw)
+    assert any(e["path"] == str(alien) and not e.get("ours") for e in plan["plan"]["entries"])
+    result = lg.do_uninstall(apply=True, **kw)
+    assert alien.exists() and not alien.is_symlink()
+    assert alien.read_text(encoding="utf-8") == "#!/bin/sh\necho unrelated-tmd\n"
+    assert result["applied"] is False
+    assert any("拒绝删除" in (x.get("output") or "") for x in result["results"])
+
+    alien.unlink()
+    alien.symlink_to(other)
+    refused = lg.do_uninstall(apply=True, **kw)
+    assert alien.is_symlink()
+    assert other.exists()
+    assert refused["applied"] is False
+    assert any("拒绝删除" in (x.get("output") or "") for x in refused["results"])

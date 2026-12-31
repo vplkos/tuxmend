@@ -26,7 +26,7 @@ tuxmend 是一个单文件 Python 3 工具，用来体检 Linux 服务器、给�
 
 | 能力 | 说明 |
 |---|---|
-| 零依赖单文件 | 只用 Python 3 标准库。拷贝 `linux_guardian.py` 即可运行，安装后命令名为 `tuxmend`。 |
+| 零依赖单文件 | 只用 Python 3 标准库。拷贝 `linux_guardian.py` 即可运行，安装后命令名为 `tuxmend`，并提供简写 `tmd`。 |
 | 默认 Dry-Run 与两步确认 | 会改系统的命令不加 `--apply` 只出计划。Web 面板先预览，再二次确认执行。 |
 | 交互式终端修复 | `sudo tuxmend doctor -i` 或 `sudo tuxmend fix` 按编号逐项处理，可跳过，修完立刻刷新状态。 |
 | 五分类 Web 控制面板 | `tuxmend web` 默认监听 `127.0.0.1:8765`，按体检与概览 / 系统维护 / 性能与基础 / 安全防护 / 运维扩展组织操作。 |
@@ -75,7 +75,7 @@ python3 linux_guardian.py doctor
 sudo install -m 755 linux_guardian.py /usr/local/bin/tuxmend
 ```
 
-安装脚本支持 `TUXMEND_REF`（默认 `main`，可钉到 `v0.6.1` 这类 tag 或 commit）、`TUXMEND_INSTALL_DIR` 和可选的 `TUXMEND_SHA256`。
+安装脚本支持 `TUXMEND_REF`（默认 `main`，可钉到 `v0.6.1` 这类 tag 或 commit）、`TUXMEND_INSTALL_DIR` 和可选的 `TUXMEND_SHA256`。以 root 装到 `/usr/local/bin` 或 `/usr/bin` 且本机在跑 systemd 时，交互安装会询问是否顺便装上 systemd 常驻服务（默认否）。脚本安装可用 `--with-service` / `--no-service`，或 `TUXMEND_SERVICE=yes` / `TUXMEND_SERVICE=no`。
 
 装好后按这三步走：
 
@@ -89,7 +89,19 @@ sudo tuxmend web
 2. 看懂结论后，用 `sudo tuxmend doctor -i`（或 `sudo tuxmend fix`）逐项修复。
 3. 需要图形化操作时，打开 `sudo tuxmend web`。
 
-`tuxmend --version` 可确认当前版本。
+安装后同时提供简写命令 `tmd`，如 `tmd doctor`、`sudo tmd fix`、`sudo tmd web`。`tuxmend --version` 或 `tmd --version` 可确认当前版本。
+
+### 无损卸载
+
+先看计划，确认后再执行。卸载会停用并删除 systemd 单元、还原 `optimize` 改动，并移除 `/usr/local/bin/tuxmend`、`tmd` 简写链接，以及 tuxmend 自己的数据和配置：
+
+```bash
+tmd uninstall
+sudo tmd uninstall --apply
+sudo tmd uninstall --apply --keep-config
+```
+
+`--keep-config` 会保留 `~/.config/tuxmend`。
 
 ## 推荐工作流
 
@@ -416,11 +428,11 @@ sudo tuxmend uninstall --apply
 sudo tuxmend uninstall --apply --keep-config
 ```
 
-- 删：systemd 单元（先停用）、optimize 的 sysctl 文件并还原运行时原值、`/etc/systemd/journald.conf.d/99-tuxmend.conf`、停用 optimize 打开的 fstrim、tuxmend 创建且带 `# tuxmend-swap` 标记的 swapfile、`/usr/local/bin/tuxmend`、`~/.config/tuxmend`（含 sudo 原用户那份）、`/var/lib/tuxmend`、日志。
+- 删：systemd 单元（先停用）、optimize 的 sysctl 文件并还原运行时原值、`/etc/systemd/journald.conf.d/99-tuxmend.conf`、停用 optimize 打开的 fstrim、tuxmend 创建且带 `# tuxmend-swap` 标记的 swapfile、`/usr/local/bin/tuxmend`、指向它的 `/usr/local/bin/tmd` 简写链接、`~/.config/tuxmend`（含 sudo 原用户那份）、`/var/lib/tuxmend`、日志。
 - 不动：`.bak-*` 备份、init 装的软件包、防火墙/DNS/时区等已生效改动、git clone 的源码目录、其他用户的配置。
-- 二进制里没有 tuxmend 标记、或单元/文件不是 tuxmend 管理的，拒绝删。
+- 二进制里没有 tuxmend 标记、或单元/文件不是 tuxmend 管理的，拒绝删。`/usr/local/bin/tmd` 若是普通文件或指向其他程序的链接，同样留下。
 - `--keep-config` 保留 `~/.config/tuxmend`。
-- 用户安装到 `~/.local/bin/tuxmend` 或自定义目录时，卸载命令不会删除那份二进制，需要自行移除。
+- 用户安装到 `~/.local/bin/tuxmend` 或自定义目录时，卸载命令不会删除那份二进制，需要自行移除。若 `~/.local/bin/tmd` 是指向同目录 `tuxmend` 的符号链接，卸载会把它列入计划并删除。
 
 </details>
 

@@ -5,7 +5,10 @@ set -eu
 TUXMEND_REF="${TUXMEND_REF:-main}"
 TUXMEND_INSTALL_DIR="${TUXMEND_INSTALL_DIR:-}"
 TUXMEND_SHA256="${TUXMEND_SHA256:-}"
+TUXMEND_SOURCE="${TUXMEND_SOURCE:-}"
+TUXMEND_SERVICE="${TUXMEND_SERVICE:-}"
 USER_INSTALL=0
+SERVICE_MODE=""
 TMPDIR_INSTALL=""
 
 die() {
@@ -31,19 +34,35 @@ Usage:
   sh install.sh --user
 
 Options:
-  --user     Install to ${HOME}/.local/bin/tuxmend
-  -h, --help Show this help
+  --user          Install to ${HOME}/.local/bin/tuxmend
+  --with-service  Install the optional systemd service when root and systemd are available
+  --no-service    Skip the systemd service without prompting
+  -h, --help      Show this help
 
 Environment:
   TUXMEND_REF          Git ref to download (default: main)
   TUXMEND_INSTALL_DIR  Custom install directory
   TUXMEND_SHA256       Optional SHA-256 checksum of linux_guardian.py
+  TUXMEND_SOURCE       Optional local linux_guardian.py to install instead of downloading
+  TUXMEND_SERVICE      yes to install the systemd service, no to skip it
 EOF
 }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --user) USER_INSTALL=1 ;;
+        --with-service)
+            if [ "${SERVICE_MODE}" = "no" ]; then
+                die "use only one of --with-service or --no-service"
+            fi
+            SERVICE_MODE=yes
+            ;;
+        --no-service)
+            if [ "${SERVICE_MODE}" = "yes" ]; then
+                die "use only one of --with-service or --no-service"
+            fi
+            SERVICE_MODE=no
+            ;;
         -h|--help)
             usage
             exit 0
@@ -54,6 +73,16 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+
+if [ -z "${SERVICE_MODE}" ] && [ -n "${TUXMEND_SERVICE}" ]; then
+    case "${TUXMEND_SERVICE}" in
+        yes) SERVICE_MODE=yes ;;
+        no) SERVICE_MODE=no ;;
+        *)
+            die "TUXMEND_SERVICE must be yes or no"
+            ;;
+    esac
+fi
 
 need_cmd() {
     command -v "$1" >/dev/null 2>&1
@@ -121,11 +150,75 @@ tolower() {
     printf '%s' "$1" | tr 'A-F' 'a-f'
 }
 
+can_install_service() {
+    [ "$(id -u)" -eq 0 ] || return 1
+    [ -d /run/systemd/system ] || return 1
+    case "${INSTALL_DIR}" in
+        /usr/local/bin|/usr/bin) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+install_systemd_service() {
+    TARGET="${DEST}"
+    if ! can_install_service; then
+        printf '%s\n' "Note: skipping systemd service; it needs root, systemd, and /usr/local/bin or /usr/bin."
+        return 0
+    fi
+    if "${TARGET}" service install --apply; then
+        printf '%s\n' "systemd service installed."
+    else
+        printf '%s\n' "Note: systemd service install did not complete. Retry with: sudo tuxmend service install --apply"
+    fi
+}
+
+maybe_install_service() {
+    if [ "${SERVICE_MODE}" = "no" ]; then
+        printf '%s\n' "Skipping systemd service."
+        return 0
+    fi
+
+    if [ "${SERVICE_MODE}" = "yes" ]; then
+        install_systemd_service
+        return 0
+    fi
+
+    if ! can_install_service; then
+        return 0
+    fi
+    if [ "${CI:-}" = "true" ] || [ "${NONINTERACTIVE:-}" = "1" ]; then
+        return 0
+    fi
+    if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
+        return 0
+    fi
+
+    printf '%s' "是否顺便安装 systemd 常驻服务（本机 Web 面板 + 每日定时体检）？多数个人机器随用随跑即可 [y/N]: " > /dev/tty
+    answer=""
+    IFS= read -r answer < /dev/tty || answer=""
+    case "${answer}" in
+        y|Y)
+            install_systemd_service
+            ;;
+        *)
+            printf '%s\n' "Skipping systemd service."
+            ;;
+    esac
+}
+
 TMPDIR_INSTALL=$(mktemp -d "${TMPDIR:-/tmp}/tuxmend-install.XXXXXX")
 TMPFILE=$(mktemp "${TMPDIR_INSTALL}/linux_guardian.py.XXXXXX")
 
-printf '%s\n' "Downloading ${URL}"
-fetch "${URL}" "${TMPFILE}"
+if [ -n "${TUXMEND_SOURCE}" ]; then
+    if [ ! -f "${TUXMEND_SOURCE}" ] || [ -L "${TUXMEND_SOURCE}" ]; then
+        die "TUXMEND_SOURCE must be a regular file: ${TUXMEND_SOURCE}"
+    fi
+    printf '%s\n' "Using local source ${TUXMEND_SOURCE}"
+    cp "${TUXMEND_SOURCE}" "${TMPFILE}"
+else
+    printf '%s\n' "Downloading ${URL}"
+    fetch "${URL}" "${TMPFILE}"
+fi
 
 if [ ! -s "${TMPFILE}" ]; then
     die "downloaded file is empty"
@@ -189,8 +282,33 @@ fi
 mv -f "${STAGE}" "${DEST}"
 STAGE=""
 
+ALIAS="${INSTALL_DIR}/tmd"
+ALIAS_OK=0
+if [ ! -e "${ALIAS}" ] && [ ! -L "${ALIAS}" ]; then
+    ALIAS_OK=1
+elif [ -L "${ALIAS}" ]; then
+    if need_cmd readlink; then
+        ALIAS_TARGET=$(readlink "${ALIAS}")
+        if [ "${ALIAS_TARGET}" = "tuxmend" ] || [ "${ALIAS_TARGET}" = "${DEST}" ]; then
+            ALIAS_OK=1
+        fi
+    fi
+fi
+
+if [ "${ALIAS_OK}" -eq 1 ]; then
+    if [ -L "${ALIAS}" ]; then
+        rm -f "${ALIAS}"
+    fi
+    ln -s tuxmend "${ALIAS}"
+    printf '%s\n' "Alias: tmd -> tuxmend"
+else
+    printf '%s\n' "Note: skipping tmd alias; ${ALIAS} already exists and is not a tuxmend symlink."
+fi
+
 printf '%s\n' "Installed: ${DEST}"
 "${DEST}" --version
+
+maybe_install_service
 
 case ":${PATH}:" in
     *:"${INSTALL_DIR}":*) ;;
@@ -204,9 +322,19 @@ printf '\n%s\n' "Next steps:"
 printf '%s\n' "  tuxmend doctor"
 printf '%s\n' "  sudo tuxmend doctor -i"
 printf '%s\n' "  sudo tuxmend web"
-if [ "${DEST}" = "/usr/local/bin/tuxmend" ]; then
-    printf '%s\n' "  sudo tuxmend uninstall --apply"
+if [ "${ALIAS_OK}" -eq 1 ]; then
+    printf '%s\n' "  tmd doctor"
+    printf '%s\n' "  sudo tmd fix"
+    printf '%s\n' "  sudo tmd web"
+fi
+if [ "${ALIAS_OK}" -eq 1 ]; then
+    printf '%s\n' "卸载：sudo tmd uninstall --apply"
 else
-    printf '%s\n' "  sudo tuxmend uninstall --apply"
-    printf '%s\n' "Note: uninstall removes /usr/local/bin/tuxmend. Delete ${DEST} yourself if this was a user or custom install."
+    printf '%s\n' "卸载：sudo tuxmend uninstall --apply"
+fi
+if [ "${DEST}" != "/usr/local/bin/tuxmend" ]; then
+    printf '%s\n' "Note: uninstall removes /usr/local/bin/tuxmend. This install is at ${DEST}; delete ${DEST} yourself."
+    if [ "${ALIAS_OK}" -eq 1 ]; then
+        printf '%s\n' "Also delete ${ALIAS} if it is still present."
+    fi
 fi
