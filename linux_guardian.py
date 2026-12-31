@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tuxmend（Linux 安全管家）：初始化 / 清理 / 监控 / 更新 / DNS / 磁盘 / 体检 / 登录检测 / 开机自启 / 告警推送 / 网页面板 / 多机 / 端口 / 安全组 / 优化 / systemd 服务 / 完整卸载。
+"""tuxmend（Linux 安全管家）：初始化 / 清理 / 监控 / 更新 / DNS / 磁盘 / 体检 / 登录检测 / 开机自启 / 告警推送 / 网页面板 / 多机 / 端口 / 安全组 / 优化 / 换源 / 时区主机名 / systemd 服务 / 完整卸载。
 
 声明：不是杀毒软件，不保证绝对安全；默认 dry-run，改前备份；
 端口扫描仅限自有机器；云安全组责任在用户；数据只在本机。
@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 
 def run(cmd, timeout=15):
@@ -199,6 +199,16 @@ def listening_ports():
             pm = re.search(r'users:\(\("([^"]+)"', line)
             if pm:
                 proc = pm.group(1)
+            pid_m = re.search(r"pid=(\d+)", line)
+            if pid_m:
+                try:
+                    raw = Path(f"/proc/{pid_m.group(1)}/cmdline").read_bytes()
+                    cmd0 = raw.split(b"\x00")[0].decode("utf-8", "ignore")
+                    base = Path(cmd0).name if cmd0 else ""
+                    if base:
+                        proc = base
+                except OSError:
+                    pass
             ports.append({"proto": proto, "port": int(port_s), "process": proc})
     # 去重
     uniq = {(p["proto"], p["port"], p["process"]): p for p in ports}
@@ -231,9 +241,30 @@ def failed_logins(limit=200):
     return count
 
 
+def _apt_lists_uninitialized():
+    """APT 软件源索引是否为空/尚未 apt update。只读。"""
+    lists = Path("/var/lib/apt/lists")
+    if not lists.is_dir():
+        return True
+    try:
+        names = os.listdir(lists)
+    except OSError:
+        return False
+    useful = [n for n in names
+              if n not in ("lock", "partial") and not n.startswith(".")]
+    if not useful:
+        return True
+    index_like = [n for n in useful
+                  if "Packages" in n or "Sources" in n or n.endswith("InRelease")
+                  or n.endswith("Release")]
+    return len(index_like) == 0
+
+
 def pending_updates():
     pm = pkg_manager()
     if pm == "apt-get":
+        if _apt_lists_uninitialized():
+            return None
         pending, _security, _pkgs = _apt_pending()
         return pending
     if pm in ("dnf", "yum"):
@@ -431,9 +462,32 @@ def audit():
     items.append({"item": "fail2ban", "status": "ok" if which("fail2ban-client") else "warn",
                   "detail": "已安装" if which("fail2ban-client") else "未安装，公网 SSH 建议装"})
     # 自动安全更新
-    auto = Path("/etc/apt/apt.conf.d/20auto-upgrades").exists() or which("dnf-automatic")
+    auto_st = auto_update_status()
+    auto = bool(auto_st.get("enabled"))
     items.append({"item": "自动安全更新", "status": "ok" if auto else "info",
-                  "detail": "已配置" if auto else "未发现 unattended-upgrades/dnf-automatic"})
+                  "detail": ("已配置" if auto else
+                             "未开启。可执行 tuxmend update --auto on，或在 Web 面板打开自动安全更新")})
+    # 暴露端口
+    try:
+        port_rep = ports_report()
+        high = port_rep.get("high_risk") or []
+        if high:
+            detail = "；".join(
+                f"{r.get('port')}/{r.get('proto')} {r.get('service') or ''} "
+                f"{(r.get('risk') or '').replace('🔴 ', '')}".strip()
+                for r in high[:6])
+            items.append({"item": "暴露端口", "status": "warn",
+                          "detail": detail + "。处理：sudo tuxmend ports 核对后，"
+                          "在安全组/防火墙关闭，或改绑 127.0.0.1"})
+        elif port_rep.get("listening"):
+            items.append({"item": "暴露端口", "status": "ok",
+                          "detail": "未发现公网高危监听"})
+        else:
+            items.append({"item": "暴露端口", "status": "info",
+                          "detail": "未取得监听端口列表"})
+    except Exception:  # noqa: BLE001
+        items.append({"item": "暴露端口", "status": "info",
+                      "detail": "端口检查失败，可手动跑 tuxmend ports"})
     # 磁盘
     for d in disk_info():
         if d["used_percent"] is not None and d["used_percent"] >= 85:
@@ -452,13 +506,15 @@ def audit():
         top = "，".join(f"{x['ip']}×{x['count']}" for x in logins["bruteforce"][:3])
         items.append({"item": "SSH 暴破", "status": "warn",
                       "detail": f"高频失败来源：{top}"})
+    elif logins.get("unreadable") or not logins.get("sources"):
+        items.append({"item": "SSH 暴破", "status": "info",
+                      "detail": logins.get("note") or "无权读取或无登录日志"})
     elif logins.get("failed_total"):
         items.append({"item": "SSH 暴破", "status": "info",
                       "detail": f"近期失败 {logins['failed_total']} 次，未达暴破阈值"})
     else:
-        items.append({"item": "SSH 暴破", "status": "ok" if logins.get("sources") else "info",
-                      "detail": "未发现高频失败来源" if logins.get("sources") else
-                                (logins.get("note") or "读不到登录日志")})
+        items.append({"item": "SSH 暴破", "status": "ok",
+                      "detail": "未发现高频失败来源"})
     if logins.get("new_ips"):
         items.append({"item": "登录来源", "status": "warn",
                       "detail": "新出现的成功登录 IP：" + ", ".join(logins["new_ips"][:8])})
@@ -466,20 +522,68 @@ def audit():
         items.append({"item": "登录来源", "status": "ok",
                       "detail": "近期成功登录 IP：" + ", ".join(logins["success_ips"][:8])})
     # 待更新
-    pu = pending_updates()
-    if pu is not None:
-        items.append({"item": "待更新软件包", "status": "warn" if pu else "ok",
-                      "detail": f"{pu} 个"})
+    if pkg_manager() == "apt-get" and _apt_lists_uninitialized():
+        items.append({"item": "待更新软件包", "status": "info",
+                      "detail": "软件源索引为空，尚未更新缓存，请先执行 apt update"})
+    else:
+        pu = pending_updates()
+        if pu is not None:
+            items.append({"item": "待更新软件包", "status": "warn" if pu else "ok",
+                          "detail": f"{pu} 个"})
     score = 100
     for it in items:
         if it["status"] == "warn":
             score -= 10
         elif it["status"] == "info":
             score -= 3
-    return {"score": max(0, score), "items": items}
+    return {"score": max(0, score), "score_label": "安全审计分", "items": items}
 
 
 # ---------- 清理 ----------
+def _docker_daemon_ok():
+    """本机有 docker 命令且 daemon 能应答才算可用。"""
+    if not which("docker"):
+        return False
+    code, _, _ = run(["docker", "info"], timeout=8)
+    return code == 0
+
+
+def docker_clean_preview():
+    """只读列出可安全回收的 Docker 构建缓存和悬空镜像。不碰正在用的容器和卷。"""
+    preview = {
+        "available": False, "dangling_images": [], "dangling_count": 0,
+        "build_cache": None, "note": None,
+        "actions": ["docker builder prune -f", "docker image prune -f"],
+    }
+    if not which("docker"):
+        preview["note"] = "未安装 docker，跳过"
+        return preview
+    if not _docker_daemon_ok():
+        preview["note"] = "docker 命令在，但 daemon 不可用，跳过"
+        return preview
+    preview["available"] = True
+    code, out, err = run(
+        ["docker", "images", "-f", "dangling=true",
+         "--format", "{{.ID}} {{.Size}} {{.Repository}}"], timeout=20)
+    if code == 0:
+        rows = []
+        for line in (out or "").splitlines():
+            parts = line.split()
+            if parts:
+                rows.append({"id": parts[0], "size": parts[1] if len(parts) > 1 else "",
+                             "name": parts[2] if len(parts) > 2 else "<none>"})
+        preview["dangling_images"] = rows[:50]
+        preview["dangling_count"] = len(rows)
+    else:
+        preview["note"] = (err or out or "读不到悬空镜像")[:200]
+    code, out, err = run(["docker", "system", "df"], timeout=20)
+    if code == 0:
+        preview["build_cache"] = out
+    preview["note"] = ("只回收构建缓存和悬空镜像；不删正在使用的容器、镜像和数据卷。"
+                       "真正清理需显式确认或加 --docker")
+    return preview
+
+
 def clean_plan():
     plan = []
     targets = [
@@ -491,11 +595,21 @@ def clean_plan():
         size = dir_size(path)
         if size:
             plan.append({"path": path, "label": label, "size": size})
+    docker = docker_clean_preview()
+    if docker.get("available"):
+        plan.append({
+            "path": "docker",
+            "label": (f"Docker 悬空镜像 {docker.get('dangling_count') or 0} 个"
+                      " + 无用构建缓存（默认不删，需 --docker 或面板单独确认）"),
+            "size": 0,
+            "docker": True,
+        })
     return plan
 
 
-def do_clean(apply=False):
+def do_clean(apply=False, docker=False):
     plan = clean_plan()
+    docker_preview = docker_clean_preview()
     total = sum(p["size"] for p in plan)
     actions = []
     pm = pkg_manager()
@@ -505,25 +619,31 @@ def do_clean(apply=False):
         actions.append([pm, "clean", "all"])
     if which("journalctl"):
         actions.append(["journalctl", "--vacuum-time=7d"])
+    docker_actions = []
+    if docker and docker_preview.get("available"):
+        docker_actions = [["docker", "builder", "prune", "-f"],
+                          ["docker", "image", "prune", "-f"]]
     results = []
+    note = ("不自动 autoremove（防误卸）；想卸先 apt-get -s autoremove 看清单。"
+            "不自动清理 ~/.cache（里面常有应用数据）。"
+            "Docker 默认只预览，不删容器和卷。")
     if apply:
         if os.geteuid() != 0:
-            return {"plan": plan, "reclaimable_estimate": total,
-                    "note": "不自动 autoremove（防误卸）；想卸先 apt-get -s autoremove 看清单",
-                    "actions": [" ".join(a) for a in actions],
+            return {"plan": plan, "reclaimable_estimate": total, "note": note,
+                    "actions": [" ".join(a) for a in actions + docker_actions],
+                    "docker": docker_preview, "docker_requested": bool(docker),
                     "applied": False, "results": [],
                     "error": "需要 root：sudo tuxmend clean --apply"}
-        for cmd in actions:
+        for cmd in actions + docker_actions:
             code, out, err = run(cmd, timeout=300)
             results.append({"cmd": " ".join(cmd), "code": code,
                             "output": (out or err)[-500:]})
     ok = apply and results and all(r["code"] == 0 for r in results)
-    if apply and not actions:
+    if apply and not actions and not docker_actions:
         ok = True
-    return {"plan": plan, "reclaimable_estimate": total,
-            "note": "不自动 autoremove（防误卸）；想卸先 apt-get -s autoremove 看清单。"
-                    "不自动清理 ~/.cache（里面常有应用数据）",
-            "actions": [" ".join(a) for a in actions],
+    return {"plan": plan, "reclaimable_estimate": total, "note": note,
+            "actions": [" ".join(a) for a in actions + docker_actions],
+            "docker": docker_preview, "docker_requested": bool(docker),
             "applied": bool(ok), "results": results,
             "error": None if (not apply or ok) else "部分清理命令失败，看 results"}
 
@@ -736,28 +856,46 @@ def pkg_lock_info(pm=None):
     return {"locked": False, "processes": [], "detail": "无锁"}
 
 
+def _apt_upgradable_rows():
+    """解析 apt list --upgradable -> [(name, suite), ...]。只读。"""
+    if not which("apt"):
+        return []
+    _, out, _ = run(["apt", "list", "--upgradable"], timeout=60)
+    rows = []
+    for line in out.splitlines():
+        m = re.match(r"^([^/\s]+)/(\S+)\s", line)
+        if m:
+            rows.append((m.group(1), m.group(2)))
+    return rows
+
+
 def _apt_pending():
     """(待更新数, 安全更新数, 包名列表)。优先 apt-check（一次给两个数），
     否则解析 apt list --upgradable（安全更新看源名带 -security）。只读，
     用本地已有软件源索引，不跑 apt-get update。"""
+    if _apt_lists_uninitialized():
+        return None, None, []
+    rows = _apt_upgradable_rows()
+    pkgs = [name for name, _suite in rows]
+    security_pkgs = [name for name, suite in rows if "-security" in suite]
     checker = "/usr/lib/update-notifier/apt-check"
     if Path(checker).exists():
         code, out, err = run([checker], timeout=60)
         m = re.match(r"\s*(\d+);(\d+)", err or out)
         if m:
-            return int(m.group(1)), int(m.group(2)), []
+            return int(m.group(1)), int(m.group(2)), pkgs[:80]
     if not which("apt"):
         return None, None, []
-    _, out, _ = run(["apt", "list", "--upgradable"], timeout=60)
-    pkgs, security = [], 0
-    for line in out.splitlines():
-        m = re.match(r"^([^/\s]+)/(\S+)\s", line)
-        if not m:
-            continue
-        pkgs.append(m.group(1))
-        if "-security" in m.group(2):
-            security += 1
-    return len(pkgs), security, pkgs[:50]
+    return len(pkgs), len(security_pkgs), pkgs[:80]
+
+
+def _apt_security_packages():
+    return [name for name, suite in _apt_upgradable_rows() if "-security" in suite]
+
+
+APT_NONINTERACTIVE = ["env", "DEBIAN_FRONTEND=noninteractive"]
+APT_CONF_GUARD = ["-o", "Dpkg::Options::=--force-confdef",
+                  "-o", "Dpkg::Options::=--force-confold"]
 
 
 _RPM_ARCHES = {
@@ -862,14 +1000,174 @@ def _disk_free(path="/"):
         return {"path": path, "total": None, "free": None, "used_percent": None}
 
 
+def auto_update_status():
+    """检测定期自动安全补丁是否开启。只读。"""
+    pm = pkg_manager()
+    info = {"pkg_manager": pm, "enabled": False, "backend": None, "detail": ""}
+    auto = Path("/etc/apt/apt.conf.d/20auto-upgrades")
+    if pm == "apt-get":
+        text = ""
+        if auto.exists() and not auto.is_symlink():
+            try:
+                text = auto.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                text = ""
+        enabled = bool(re.search(r'APT::Periodic::Unattended-Upgrade\s+"1"', text))
+        info.update(backend="unattended-upgrades", enabled=enabled,
+                    detail=("已开启定期自动安全补丁" if enabled
+                            else "未开启定期自动安全补丁"))
+        if which("unattended-upgrade"):
+            info["unattended_installed"] = True
+        else:
+            info["unattended_installed"] = False
+            if _systemd_running() and Path(
+                    "/etc/systemd/system/tuxmend-update.timer").exists():
+                info.update(backend="tuxmend-timer", enabled=True,
+                            detail="已用 tuxmend systemd timer 做定期安全补丁")
+        return info
+    if pm in ("dnf", "yum"):
+        timer_on = False
+        if _systemd_running():
+            timer_on = run(["systemctl", "is-enabled", "dnf-automatic.timer"])[1] == "enabled"
+        info.update(backend="dnf-automatic", enabled=timer_on,
+                    detail=("dnf-automatic.timer 已开启" if timer_on
+                            else "dnf-automatic.timer 未开启"))
+        return info
+    info["detail"] = "当前包管理器不支持自动安全更新开关"
+    return info
+
+
+def do_auto_update(enable=True, apply=False, conf_path=None, unit_dir=None):
+    """开启/关闭定期自动安全补丁。默认 dry-run。"""
+    status = auto_update_status()
+    result = {"applied": False, "enable": bool(enable), "status": status,
+              "plan": [], "results": [], "error": None, "refused": False}
+    pm = pkg_manager()
+    target = Path(conf_path or "/etc/apt/apt.conf.d/20auto-upgrades")
+    unit_dir = Path(unit_dir or "/etc/systemd/system")
+    if pm == "apt-get":
+        if enable:
+            result["plan"] = [
+                "确认不会自动重启机器",
+                f"写入 {target}：每天刷新索引并只装安全更新",
+            ]
+            if not which("unattended-upgrade"):
+                if _systemd_running():
+                    result["plan"].append(
+                        "未装 unattended-upgrades：改用 tuxmend-update.timer 每天跑安全更新")
+                else:
+                    result["plan"].append(
+                        "当前环境未运行 systemd，且未装 unattended-upgrades，无法开启定期自动更新")
+                    result["unsupported"] = True
+        else:
+            result["plan"] = [f"关闭 {target} 的 Unattended-Upgrade",
+                              "如有 tuxmend-update.timer 则停用"]
+    elif pm in ("dnf", "yum"):
+        verb = "enable --now" if enable else "disable --now"
+        result["plan"] = [f"systemctl {verb} dnf-automatic.timer"]
+    else:
+        result.update(refused=True, error="当前系统不支持自动安全更新开关")
+        return result
+    if not apply:
+        result["hint"] = ("dry-run，未执行。确认后：sudo tuxmend update --auto "
+                          + ("on" if enable else "off") + " --apply")
+        if result.get("unsupported"):
+            result["hint"] = "当前环境无法开启定期自动安全更新（无 systemd 且缺少对应工具）"
+        elif pm in ("dnf", "yum") and not _systemd_running():
+            result["hint"] = "当前环境未运行 systemd，无法开关 dnf-automatic.timer"
+            result["unsupported"] = True
+        return result
+    blockers = []
+    if os.geteuid() != 0:
+        blockers.append("需要 root：sudo tuxmend update --auto "
+                        + ("on" if enable else "off") + " --apply")
+    if blockers:
+        result.update(refused=True, error="；".join(blockers), blockers=blockers)
+        return result
+    if pm == "apt-get":
+        if target.is_symlink():
+            result.update(refused=True, error=f"{target} 是符号链接，拒绝写入")
+            return result
+        if enable:
+            _, cfg, _ = run(["apt-config", "dump"])
+            if re.search(r'Unattended-Upgrade::Automatic-Reboot\s+"true"', cfg or ""):
+                result.update(refused=True, error=(
+                    "unattended-upgrades 配置了 Automatic-Reboot true，拒绝开启自动更新；"
+                    "先改成 false"))
+                return result
+        if target.exists():
+            backup_file(str(target))
+        flag = "1" if enable else "0"
+        text = (f"{MANAGED_MARKER} auto security updates；tuxmend 不会自动重启\n"
+                f'APT::Periodic::Update-Package-Lists "{flag}";\n'
+                f'APT::Periodic::Unattended-Upgrade "{flag}";\n')
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write(target, text, mode=0o644)
+            result["results"].append({"step": f"写 {target}", "code": 0, "output": "已写入"})
+        except OSError as e:
+            result["error"] = f"写 {target} 失败：{e}"
+            return result
+        timer = unit_dir / "tuxmend-update.timer"
+        service = unit_dir / "tuxmend-update.service"
+        if enable and not which("unattended-upgrade") and _systemd_running():
+            try:
+                cmd = " ".join(_self_command())
+            except ValueError:
+                cmd = "/usr/local/bin/tuxmend"
+            svc = (f"{MANAGED_MARKER}\n[Unit]\nDescription=tuxmend 定期安全更新\n\n"
+                   f"[Service]\nType=oneshot\nExecStart={cmd} update --apply\n")
+            tmr = (f"{MANAGED_MARKER}\n[Unit]\nDescription=tuxmend 每日安全更新\n\n"
+                   "[Timer]\nOnCalendar=daily\nRandomizedDelaySec=1h\nPersistent=true\n\n"
+                   "[Install]\nWantedBy=timers.target\n")
+            try:
+                _atomic_write(service, svc, mode=0o644)
+                _atomic_write(timer, tmr, mode=0o644)
+            except OSError as e:
+                result["error"] = f"写自动更新 timer 失败：{e}"
+                return result
+            for cmdv in (["systemctl", "daemon-reload"],
+                         ["systemctl", "enable", "--now", "tuxmend-update.timer"]):
+                code, out, err = run(cmdv, timeout=60)
+                result["results"].append({"step": " ".join(cmdv), "code": code,
+                                          "output": (out or err)[-200:]})
+        elif not enable and timer.exists() and not timer.is_symlink():
+            try:
+                ours = MANAGED_MARKER in timer.read_text(errors="ignore")
+            except OSError:
+                ours = False
+            if ours and _systemd_running():
+                run(["systemctl", "disable", "--now", "tuxmend-update.timer"], timeout=60)
+        result["applied"] = result["error"] is None
+        result["status"] = auto_update_status()
+        return result
+    # dnf / yum
+    if not _systemd_running():
+        result["error"] = "没跑 systemd，无法开关 dnf-automatic.timer"
+        return result
+    verb = ["systemctl", "enable", "--now", "dnf-automatic.timer"] if enable else \
+        ["systemctl", "disable", "--now", "dnf-automatic.timer"]
+    code, out, err = run(verb, timeout=60)
+    result["results"].append({"step": " ".join(verb), "code": code,
+                              "output": (out or err)[-200:]})
+    result["applied"] = code == 0
+    if code != 0:
+        result["error"] = (out or err or "开关 dnf-automatic 失败")[-200:]
+    result["status"] = auto_update_status()
+    return result
+
+
 def update_check():
     """只读检查：待更新/安全更新/需重启/内核/锁/磁盘。返回 dict 供 JSON。"""
     pm = pkg_manager()
     pending = security = None
     pkgs, note = [], ""
+    lists_empty = pm == "apt-get" and _apt_lists_uninitialized()
     if pm == "apt-get":
         pending, security, pkgs = _apt_pending()
-        note = "基于本地软件源索引，可能不是最新（apt-get update 后更准）"
+        note = ("软件源索引为空，尚未更新缓存，请先执行 apt update"
+                if lists_empty else
+                "基于本地软件源索引，可能不是最新（apt-get update 后更准）")
     elif pm in ("dnf", "yum"):
         pending, security, pkgs = _dnf_pending(pm)
         note = "基于本地缓存元数据（--cacheonly 只读），可能不是最新"
@@ -890,6 +1188,10 @@ def update_check():
         "disk_root": _disk_free("/"),
         "disk_boot": boot if boot and boot["total"] != _disk_free("/")["total"] else None,
         "unattended_upgrade_installed": which("unattended-upgrade"),
+        "pending_packages": pkgs,
+        "security_packages": (_apt_security_packages() if pm == "apt-get" else []),
+        "auto_update": auto_update_status(),
+        "apt_lists_ready": (not lists_empty) if pm == "apt-get" else None,
     }
 
 
@@ -921,53 +1223,84 @@ def _update_blockers(check):
     return blockers
 
 
-def do_update(apply=False):
-    """默认只读检查；apply=True 且前置检查全过才装安全更新。
-    apt：优先 unattended-upgrade（只装安全源）；没装则先模拟 upgrade，
-    模拟发现要卸载包就拒绝（防连带卸掉关键组件），通过才 upgrade，
-    conffile 冲突保留旧配置（--force-confold）免得卡在交互提问。
-    dnf/yum：upgrade --security。pacman：永远拒绝，只给手动命令。
-    永不自动重启，装完报告是否需要重启，由人决定。"""
+def do_update(apply=False, upgrade_all=False):
+    """默认只读检查；apply=True 且前置检查全过才装更新。
+    默认只装安全补丁；upgrade_all=True（CLI --all）才做全部系统更新。
+    apt：已装且配置安全时优先 unattended-upgrade；否则走非交互 apt-get，
+    带 --force-confdef/--force-confold 保护原配置。
+    dnf/yum：默认 upgrade --security；--all 才全量 upgrade。
+    pacman：永远拒绝。永不自动重启。"""
     check = update_check()
     result = {"check": check, "applied": False, "refused": False,
-              "blockers": [], "results": [], "reboot_after": None}
+              "blockers": [], "results": [], "reboot_after": None,
+              "upgrade_all": bool(upgrade_all),
+              "mode": "all" if upgrade_all else "security"}
     if not apply:
-        result["hint"] = ("dry-run，未执行。确认后：sudo tuxmend update --apply"
-                          if check["pkg_manager"] != "pacman"
-                          else "pacman 请手动：pacman -Syu（不要只跑 pacman -Sy）")
+        if check["pkg_manager"] == "pacman":
+            result["hint"] = "pacman 请手动：pacman -Syu（不要只跑 pacman -Sy）"
+        elif check.get("apt_lists_ready") is False:
+            result["hint"] = "软件源索引为空，尚未更新缓存，请先执行 apt update，再重新检查"
+        elif (check.get("pending_updates") or 0) == 0 and not upgrade_all:
+            result["hint"] = "当前没有待更新包，无需执行 --apply"
+        elif upgrade_all:
+            result["hint"] = ("dry-run，未执行。全部系统更新可能短暂重启服务，"
+                              "确认后：sudo tuxmend update --all --apply")
+        else:
+            result["hint"] = "dry-run，未执行。确认后：sudo tuxmend update --apply"
+        auto = check.get("auto_update") or {}
+        if auto and not auto.get("enabled"):
+            result["hint"] += "。自动安全更新未开启，可执行 tuxmend update --auto on"
         return result
 
     blockers = _update_blockers(check)
+    if upgrade_all and check["pkg_manager"] == "pacman":
+        blockers.append("pacman 全量更新也永不自动执行")
     if blockers:
         result.update(refused=True, blockers=blockers)
         return result
 
     pm = check["pkg_manager"]
-    env = ["env", "DEBIAN_FRONTEND=noninteractive"]
+    env = list(APT_NONINTERACTIVE)
     steps = []
     if pm == "apt-get":
         steps.append(env + ["apt-get", "update"])
-        if not check["unattended_upgrade_installed"]:
-            result.update(refused=True, blockers=[
-                "未装 unattended-upgrades，拒绝全量 upgrade 冒充安全更新；"
-                "先 sudo apt-get install -y unattended-upgrades，或手动 apt upgrade 盯着看"])
-            return result
         _, cfg, _ = run(["apt-config", "dump"])
-        if re.search(r'Unattended-Upgrade::Automatic-Reboot\s+"true"', cfg):
+        if re.search(r'Unattended-Upgrade::Automatic-Reboot\s+"true"', cfg or ""):
             result.update(refused=True, blockers=[
                 "unattended-upgrades 配置了 Automatic-Reboot true，可能自动重启，已拒绝；"
                 "改成 false 后再跑"])
             return result
-        origins = re.findall(r'Unattended-Upgrade::Allowed-Origins::\s+"([^"]+)"', cfg)
-        bad = [o for o in origins if "security" not in o.lower() and "esm" not in o.lower()]
-        if bad:
-            result.update(refused=True, blockers=[
-                f"unattended-upgrades 生效配置含非安全源 {bad}，已拒绝；"
-                "只保留 security 源后再跑"])
-            return result
-        steps.append(env + ["unattended-upgrade", "-v"])
+        if upgrade_all:
+            steps.append(env + ["apt-get", "-y"] + APT_CONF_GUARD + ["upgrade"])
+        elif check["unattended_upgrade_installed"]:
+            origins = re.findall(r'Unattended-Upgrade::Allowed-Origins::\s+"([^"]+)"',
+                                 cfg or "")
+            bad = [o for o in origins
+                   if "security" not in o.lower() and "esm" not in o.lower()]
+            if bad:
+                result.update(refused=True, blockers=[
+                    f"unattended-upgrades 生效配置含非安全源 {bad}，已拒绝；"
+                    "只保留 security 源后再跑"])
+                return result
+            steps.append(env + ["unattended-upgrade", "-v"])
+        else:
+            pkgs = _apt_security_packages()
+            if not pkgs:
+                result["applied"] = True
+                result["results"].append({
+                    "cmd": "apt 安全更新", "code": 0,
+                    "output": "没有可安装的安全更新（未装 unattended-upgrades，"
+                              "已按本地索引筛选 -security 源）"})
+                result["reboot_after"] = reboot_required_info(pm)
+                result["pending_after"] = update_check()["pending_updates"]
+                return result
+            steps.append(env + ["apt-get", "-y"] + APT_CONF_GUARD
+                         + ["install", "--only-upgrade"] + pkgs)
     else:  # dnf / yum
-        steps.append([pm, "upgrade", "--security", "-y"])
+        if upgrade_all:
+            steps.append([pm, "upgrade", "-y"])
+        else:
+            steps.append([pm, "upgrade", "--security", "-y"])
 
     for cmd in steps:
         code, out, err = run(cmd, timeout=1800)
@@ -987,17 +1320,33 @@ def print_update(r):
     c = r["check"]
     print(f"包管理器 {c['pkg_manager'] or '未找到'}  运行内核 {c['kernel_running']}")
     if c["pending_updates"] is None:
-        print("待更新 未知（查不到）")
+        if c.get("apt_lists_ready") is False:
+            print("待更新 未知（软件源索引为空，请先执行 apt update）")
+        else:
+            print("待更新 未知（查不到）")
     else:
         line = f"待更新 {c['pending_updates']} 个"
         if c["security_updates"] is not None:
             line += f"，其中安全更新 {c['security_updates']} 个"
         print(line)
-        if c["pending_packages_sample"]:
-            print("  例：" + ", ".join(c["pending_packages_sample"][:10]))
+        pkgs = c.get("pending_packages") or c.get("pending_packages_sample") or []
+        if pkgs:
+            print("  待更新包：" + ", ".join(pkgs[:20])
+                  + (" …" if len(pkgs) > 20 else ""))
+        sec = c.get("security_packages") or []
+        if sec:
+            print("  安全更新包：" + ", ".join(sec[:20])
+                  + (" …" if len(sec) > 20 else ""))
     if c["note"]:
         print(f"  注：{c['note']}")
-    print(f"重启 {'需要' if c['reboot']['required'] else '不需要'}：{c['reboot']['detail']}")
+    auto = c.get("auto_update") or {}
+    if auto:
+        print("自动安全更新：" + (auto.get("detail") or ("已开启" if auto.get("enabled") else "未开启")))
+    print(f"模式：{'全部系统更新' if r.get('upgrade_all') else '仅安全补丁（推荐）'}")
+    if c["reboot"]["required"]:
+        print(f"重启 需要：{c['reboot']['detail']}")
+    else:
+        print("无需重启")
     print(f"包管理锁 {'被占用' if c['lock']['locked'] else '无'}：{c['lock']['detail']}")
     d = c["disk_root"]
     if d["free"] is not None:
@@ -1013,7 +1362,8 @@ def print_update(r):
     if r.get("error"):
         print(r["error"])
     if r["applied"]:
-        print(f"安全更新已安装。剩余待更新 {r['pending_after']} 个；"
+        kind = "全部系统更新" if r.get("upgrade_all") else "安全更新"
+        print(f"{kind}已安装。剩余待更新 {r['pending_after']} 个；"
               f"{'需要重启才生效（tuxmend 不会自动重启）' if r['reboot_after']['required'] else '不需要重启'}")
 
 
@@ -1317,8 +1667,14 @@ def do_dns(apply=False, servers=None, test_domains=None):
               "blockers": [], "method": method, "servers": valid,
               "backup": None, "rolled_back": False, "results": []}
     if not apply:
-        result["hint"] = (f"dry-run，未执行。确认后：sudo tuxmend dns --apply"
-                          f"（将通过 {method} 设为 {', '.join(valid)}，改前备份、失败自动回滚）")
+        warns = [f for f in check.get("findings") or [] if f.get("status") == "warn"]
+        tests = check.get("resolution_tests") or []
+        ok_count = sum(1 for t in tests if t.get("ok"))
+        if tests and ok_count == len(tests) and not warns:
+            result["hint"] = "解析正常，当前 DNS 工作正常，无需修改"
+        else:
+            result["hint"] = (f"dry-run，未执行。确认后：sudo tuxmend dns --apply"
+                              f"（将通过 {method} 设为 {', '.join(valid)}，改前备份、失败自动回滚）")
         return result
 
     blockers = list(errors)
@@ -1891,12 +2247,13 @@ def _check(name, level, detail, fix_cmd=None):
 
 def _time_sync():
     """时间同步：timedatectl 优先，chrony/ntpstat 兜底。返回一条 check。"""
-    fix = "sudo timedatectl set-ntp true   # 开启 NTP 对时；时区不对再加 " \
-          "sudo timedatectl set-timezone Asia/Shanghai"
+    systemd_ok = Path("/run/systemd/system").is_dir()
+    fix = ("sudo timedatectl set-ntp true   # 开启 NTP 对时；时区不对再加 "
+           "sudo timedatectl set-timezone Asia/Shanghai") if systemd_ok else None
     if which("timedatectl"):
-        _, out, _ = run(["timedatectl", "show", "-p", "NTPSynchronized",
-                         "-p", "NTP", "-p", "Timezone"], timeout=10)
-        props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        code, out, err = run(["timedatectl", "show", "-p", "NTPSynchronized",
+                              "-p", "NTP", "-p", "Timezone"], timeout=10)
+        props = dict(line.split("=", 1) for line in (out or "").splitlines() if "=" in line)
         if props.get("NTPSynchronized") == "yes":
             return _check("时间同步", "green",
                           f"NTP 已同步，时区 {props.get('Timezone', '未知')}")
@@ -1905,6 +2262,13 @@ def _time_sync():
                           f"NTP 未同步（NTP={props.get('NTP', '?')}，"
                           f"时区 {props.get('Timezone', '未知')}），"
                           "时间不准会影响证书、日志和定时任务", fix)
+        if not systemd_ok:
+            return _check("时间同步", "yellow",
+                          "timedatectl 已安装，但当前环境未运行 systemd/D-Bus，无法对时")
+        if code != 0:
+            return _check("时间同步", "yellow",
+                          f"timedatectl 执行失败：{(err or out or '无输出')[:120]}",
+                          fix)
     if which("chronyc"):
         code, out, _ = run(["chronyc", "tracking"], timeout=10)
         if code == 0 and "Leap status" in out:
@@ -1917,6 +2281,9 @@ def _time_sync():
         return _check("时间同步", "green" if code == 0 else "yellow",
                       (out.splitlines() or ["ntpstat 无输出"])[0],
                       None if code == 0 else fix)
+    if not systemd_ok:
+        return _check("时间同步", "yellow",
+                      "当前环境未运行 systemd，且没有 chronyc/ntpstat，无法确认对时")
     return _check("时间同步", "yellow", "没找到 timedatectl/chronyc/ntpstat，无法确认对时", fix)
 
 
@@ -1937,11 +2304,18 @@ def _doctor_from_monitor(m, checks):
             "系统负载", level,
             f"load1 {load['load1']:.2f} / {load['cpus']} 核",
             "top -o %CPU   # 看谁在吃 CPU" if level != "green" else None))
-    failed = m.get("failed_services") or []
-    checks.append(_check(
-        "systemd 服务", "yellow" if failed else "green",
-        ("失败服务：" + ", ".join(failed)) if failed else "无失败服务",
-        f"systemctl status {failed[0]}   # 看失败原因，确认后再 restart" if failed else None))
+    systemd_ok = m.get("systemd")
+    if systemd_ok is None:
+        systemd_ok = bool(which("systemctl") and Path("/run/systemd/system").is_dir())
+    if not systemd_ok:
+        checks.append(_check("systemd 服务", "yellow",
+                             "当前环境未运行 systemd，已跳过"))
+    else:
+        failed = m.get("failed_services") or []
+        checks.append(_check(
+            "systemd 服务", "yellow" if failed else "green",
+            ("失败服务：" + ", ".join(failed)) if failed else "无失败服务",
+            f"systemctl status {failed[0]}   # 看失败原因，确认后再 restart" if failed else None))
     ssh_fail = m.get("ssh_failed_logins_24h")
     if ssh_fail is not None:
         level = "red" if ssh_fail >= 1000 else "yellow" if ssh_fail >= 100 else "green"
@@ -1955,8 +2329,14 @@ def _doctor_from_update(update, m, checks):
     if update is None:  # 兜底：monitor 里的待更新数
         pu = m.get("pending_updates")
         if pu is None:
-            checks.append(_check("系统更新", "yellow", "未检查更新（update 数据未传入）",
-                                 "apt list --upgradable   # Debian/Ubuntu 手动看"))
+            if pkg_manager() == "apt-get" and _apt_lists_uninitialized():
+                checks.append(_check(
+                    "系统更新", "yellow",
+                    "软件源索引为空，尚未更新缓存，请先执行 apt update",
+                    "sudo apt-get update   # 先刷新软件源索引"))
+            else:
+                checks.append(_check("系统更新", "yellow", "未检查更新（update 数据未传入）",
+                                     "apt list --upgradable   # Debian/Ubuntu 手动看"))
         else:
             checks.append(_check("系统更新", "yellow" if pu else "green",
                                  f"{pu} 个待更新" if pu else "已是最新",
@@ -1986,10 +2366,25 @@ def _doctor_from_update(update, m, checks):
         level = "green"
     else:
         level = "yellow"
-    fix = update.get("fix_cmd") or (
-        "sudo reboot   # 挑业务低峰重启" if reboot and not pending else
-        "sudo tuxmend update --apply   # 只装安全更新，带安全门"
-        if level != "green" else None)
+    if update.get("apt_lists_ready") is False:
+        level = "yellow"
+        detail = "软件源索引为空，尚未更新缓存，请先执行 apt update"
+    elif pending == 0 and not reboot:
+        detail = "0 个待更新"
+    auto = update.get("auto_update") or {}
+    if auto and not auto.get("enabled") and level == "green":
+        level = "yellow"
+        detail += "；自动安全更新未开启"
+    fix = update.get("fix_cmd")
+    if not fix:
+        if update.get("apt_lists_ready") is False:
+            fix = "sudo apt-get update   # 先刷新软件源索引"
+        elif reboot and not pending:
+            fix = "sudo reboot   # 挑业务低峰重启"
+        elif pending:
+            fix = "sudo tuxmend update --apply   # 只装安全更新，带安全门"
+        elif auto and not auto.get("enabled"):
+            fix = "sudo tuxmend update --auto on --apply   # 或在 Web 面板打开自动安全更新"
     checks.append(_check("系统更新", level, detail, fix))
 
 
@@ -2019,9 +2414,16 @@ def _doctor_from_dns(dns, checks):
         level = "red"
     else:
         level = "yellow"
-    fix = dns.get("fix_cmd") or (
-        "tuxmend dns   # 先看诊断；修复用 sudo tuxmend dns --apply（备份+回滚）"
-        if level != "green" else None)
+    tests = dns.get("resolution_tests") or []
+    resolution_ok = bool(tests) and all(t.get("ok") for t in tests)
+    if dns.get("ok") is True or resolution_ok:
+        if not _warn:
+            level = "green"
+    fix = dns.get("fix_cmd")
+    if not fix and level != "green":
+        fix = "tuxmend dns   # 先看诊断；确认需要时再用 sudo tuxmend dns --apply（备份+回滚）"
+    if level == "green":
+        fix = None
     checks.append(_check("DNS 解析", level, detail, fix))
 
 
@@ -2060,7 +2462,7 @@ def _doctor_from_audit(a, checks):
     fw = [i for i in items if "防火墙" in i.get("item", "")]
     rest = [i for i in items if i not in ssh and i not in fw
             and not i.get("item", "").startswith("磁盘")
-            and i.get("item") not in ("待更新软件包", "systemd 失败服务")]
+            and i.get("item") not in ("待更新软件包", "systemd 失败服务", "暴露端口")]
     if ssh:
         level = max((_norm_level(i["status"]) for i in ssh),
                     key=lambda lv: {"green": 0, "yellow": 1, "red": 2}[lv])
@@ -2090,13 +2492,45 @@ def _doctor_from_audit(a, checks):
         fix = None
         if any("fail2ban" in i["item"] for i in bad):
             fix = "sudo apt-get install -y fail2ban && sudo systemctl enable --now fail2ban"
+        elif any("自动安全更新" in i["item"] for i in bad):
+            fix = "sudo tuxmend update --auto on --apply   # 或在 Web 面板打开"
         elif bad:
             fix = "跑 audit 看每项详情"
         checks.append(_check("其他安全巡检", level, detail, fix))
 
 
+def _doctor_from_ports(checks, ports_data=None):
+    try:
+        report = ports_data if isinstance(ports_data, dict) else ports_report()
+    except Exception:  # noqa: BLE001
+        checks.append(_check("暴露端口", "yellow", "端口检查失败，可手动跑 tuxmend ports"))
+        return
+    high = report.get("high_risk") or []
+    if high:
+        detail = "；".join(
+            f"{r.get('port')}/{r.get('proto')} {r.get('service') or ''} "
+            f"{(r.get('risk') or '').replace('🔴 ', '')}".strip()
+            for r in high[:6])
+        checks.append(_check(
+            "暴露端口", "red", detail,
+            "sudo tuxmend ports   # 核对后在安全组/防火墙关闭高危端口，或改绑 127.0.0.1"))
+        return
+    warns = [r for r in (report.get("listening") or []) if r.get("risk_level") == "warn"]
+    if warns:
+        detail = "；".join(f"{r.get('port')}/{r.get('proto')} {r.get('risk') or ''}"
+                          for r in warns[:6])
+        checks.append(_check("暴露端口", "yellow", detail,
+                             "sudo tuxmend ports   # 核对这些监听是否必须对公网"))
+    else:
+        checks.append(_check("暴露端口", "green", "未发现公网高危监听"))
+
+
 def _doctor_from_logins(report, checks):
     if not report:
+        return
+    if report.get("unreadable"):
+        checks.append(_check("登录日志", "yellow",
+                             report.get("note") or "无权读取或无登录日志"))
         return
     if report.get("bruteforce"):
         top = "，".join(f"{x['ip']}×{x['count']}" for x in report["bruteforce"][:5])
@@ -2114,7 +2548,8 @@ def _doctor_from_logins(report, checks):
             "近期成功登录 IP：" + ", ".join(report["success_ips"][:8])))
 
 
-def doctor(update=None, dns=None, disk=None, monitor_data=None, audit_data=None):
+def doctor(update=None, dns=None, disk=None, monitor_data=None, audit_data=None,
+           ports_data=None):
     """一键体检：汇总成扎啤版红黄绿 + 每条可复制修复命令 + 总分。
 
     update/dns/disk 传对应模块的 dict（约定见本节顶部注释）；
@@ -2141,7 +2576,17 @@ def doctor(update=None, dns=None, disk=None, monitor_data=None, audit_data=None)
     _doctor_from_dns(dns, checks)
     checks.append(_time_sync())
     _doctor_from_audit(a, checks)
+    _doctor_from_ports(checks, ports_data)
     _doctor_from_logins(logins_report(), checks)
+    try:
+        opt = optimize_report()
+        n = len(opt.get("suggestions") or [])
+        if n:
+            checks.append(_check("系统优化", "yellow", f"{n} 项可做可逆优化"))
+        else:
+            checks.append(_check("系统优化", "green", "当前没有待应用的优化项"))
+    except Exception:  # noqa: BLE001
+        checks.append(_check("系统优化", "yellow", "优化项检查失败，可手动跑 tuxmend optimize --list"))
 
     counts = {lv: sum(1 for c in checks if c["level"] == lv)
               for lv in ("green", "yellow", "red")}
@@ -2162,14 +2607,18 @@ def doctor(update=None, dns=None, disk=None, monitor_data=None, audit_data=None)
         "level": level, "conclusion": conclusion,
         "counts": counts, "checks": checks,
         "audit_score": a.get("score"),
+        "score_label": "综合健康分",
+        "audit_score_label": "安全审计分",
         "note": "只读体检，未执行任何修复；修复命令请逐条确认后手动复制执行",
     }
 
 
 def print_doctor(r):
     mark = {"green": "🟢", "yellow": "🟡", "red": "🔴"}
-    print(f"{mark.get(r['level'], '⚪')} 一键体检 {r['score']}/100（{r['grade']} 级）"
+    print(f"{mark.get(r['level'], '⚪')} 一键体检 综合健康分 {r['score']}/100（{r['grade']} 级）"
           f"  🟢{r['counts']['green']} 🟡{r['counts']['yellow']} 🔴{r['counts']['red']}")
+    if r.get("audit_score") is not None:
+        print(f"安全审计分 {r['audit_score']}/100")
     print(r["conclusion"])
     for c in r["checks"]:
         print(f"{mark.get(c['level'], '⚪')} {c['name']}：{c['detail']}")
@@ -2447,7 +2896,7 @@ def ports_report(scan_host=None, port_spec=None):
     high = [r for r in listening if r["risk_level"] == "high"]
     if high:
         warnings.append("有 " + str(len(high)) + " 个高危端口监听在所有网卡/公网 IP 上，"
-                        "安全组或防火墙一旦放行即公网可达，见下方 🔴 行")
+                        "安全组或防火墙一旦放行即公网可达")
     scan = None
     if scan_host:
         host = str(scan_host).strip()
@@ -3190,17 +3639,39 @@ def _parse_last_output(text, success):
                 break
 
 
+def _login_source_status(path):
+    p = Path(path)
+    if not p.exists():
+        return "missing"
+    try:
+        p.open("rb").close()
+        return "ok"
+    except PermissionError:
+        return "denied"
+    except OSError:
+        return "denied"
+
+
 def logins_report():
     """只读汇总近期成功登录 IP、新出现 IP、SSH 失败高频来源。"""
     failed, success = {}, set()
     sources = []
+    denied = []
     if which("journalctl"):
-        _, out, _ = run(["journalctl", "-u", "ssh", "-u", "sshd",
-                         "--since", "-7d", "--no-pager", "-q"], timeout=20)
+        code, out, err = run(["journalctl", "-u", "ssh", "-u", "sshd",
+                              "--since", "-7d", "--no-pager", "-q"], timeout=20)
+        blob = (out or "") + "\n" + (err or "")
         if out:
             _parse_login_blob(out, failed, success)
             sources.append("journalctl")
+        elif code != 0 and ("permission" in blob.lower() or "denied" in blob.lower()
+                            or "not permitted" in blob.lower()):
+            denied.append("journalctl")
     for path in ("/var/log/auth.log", "/var/log/secure"):
+        status = _login_source_status(path)
+        if status == "denied":
+            denied.append(path)
+            continue
         text = _read_text_tail(path)
         if text:
             _parse_login_blob(text, failed, success)
@@ -3219,20 +3690,26 @@ def logins_report():
     new_ips = [ip for ip in success_ips
                if _is_ip(ip) and ipaddress.ip_address(ip).is_global]
     note = None
-    if not sources:
-        note = "读不到 journalctl / auth.log / secure / last，无法分析登录"
+    unreadable = not sources
+    if unreadable:
+        note = "无权读取或无登录日志"
     return {
         "sources": sources,
         "success_ips": success_ips,
         "new_ips": new_ips,
         "failed_by_ip": failed,
-        "failed_total": sum(failed.values()),
+        "failed_total": None if unreadable else sum(failed.values()),
         "bruteforce": bruteforce,
         "note": note,
+        "unreadable": unreadable,
+        "denied": denied,
     }
 
 
 def print_logins(r):
+    if r.get("unreadable") or (r.get("note") and not r.get("sources")):
+        print(r.get("note") or "无权读取或无登录日志")
+        return
     if r.get("note"):
         print(r["note"])
     print("成功登录 IP：" + (", ".join(r.get("success_ips") or []) or "无"))
@@ -3379,25 +3856,64 @@ def maybe_notify_doctor(doc, force=False, path=None):
         return {"sent": 0, "results": [], "error": str(e)}
 
 
-def do_optimize_restore(apply=False, sysctl_file=None, state_dir=None):
-    """把 optimize 改过的 sysctl / fstrim 还原为记录的原值。默认 dry-run。"""
+def _restore_tuxmend_swap(state, swap_path=None, fstab=None, apply=False):
+    """只移除带 # tuxmend-swap 标记且 state 记录由 tuxmend 创建的 swapfile。"""
+    info = {"plan": [], "results": [], "error": None}
+    recorded = state.get("swapfile") if isinstance(state.get("swapfile"), dict) else {}
+    path = Path(swap_path or recorded.get("path") or SWAP_FILE)
+    fstab_path = Path(fstab or "/etc/fstab")
+    marked = False
+    try:
+        text = fstab_path.read_text(encoding="utf-8", errors="ignore") if fstab_path.is_file() else ""
+        marked = SWAP_MARKER in text and str(path) in text
+    except OSError:
+        text = ""
+    if not (recorded.get("created_by_tuxmend") and marked):
+        return info
+    info["plan"] = [f"swapoff {path}", f"从 fstab 去掉 {SWAP_MARKER} 行", f"删除 {path}"]
+    if not apply:
+        return info
+    run(["swapoff", str(path)], timeout=30)
+    if fstab_path.is_file() and not fstab_path.is_symlink():
+        kept = [ln for ln in text.splitlines() if SWAP_MARKER not in ln]
+        backup_file(str(fstab_path))
+        _atomic_write(fstab_path, "\n".join(kept) + ("\n" if kept else ""), mode=0o644)
+    if path.exists() and not path.is_symlink() and path.is_file():
+        try:
+            path.unlink()
+            info["results"].append({"step": f"删 {path}", "code": 0, "output": "已删除 tuxmend swap"})
+        except OSError as e:
+            info["results"].append({"step": f"删 {path}", "code": 1, "output": str(e)})
+            info["error"] = str(e)
+    state.pop("swapfile", None)
+    return info
+
+
+def do_optimize_restore(apply=False, sysctl_file=None, state_dir=None,
+                        journald_file=None, swap_path=None, fstab=None):
+    """把 optimize 改过的 sysctl / fstrim / journald / swap 还原。默认 dry-run。"""
     result = {"applied": False, "plan": [], "results": [], "error": None}
     try:
         state = _state_load(state_dir)
-    except ValueError as e:
+    except (ValueError, OSError) as e:
         result["error"] = str(e)
         return result
     originals = state.get("sysctl_originals") or {}
     target = Path(sysctl_file or SYSCTL_FILE)
+    jpath = Path(journald_file or JOURNALD_FILE)
     if originals:
         for key, value in sorted(originals.items()):
             if key in OPTIMIZE_SYSCTL and value is not None and \
-                    re.fullmatch(r"[A-Za-z0-9_.-]+", str(value)):
+                    re.fullmatch(r"[A-Za-z0-9_.\s-]+", str(value)):
                 result["plan"].append(f"sysctl -w {key}={value}")
     if target.exists():
         result["plan"].append(f"删除 {target}（仅限 tuxmend 管理的文件）")
     if state.get("fstrim_enabled_by_tuxmend") or state.get("fstrim_enable_pending"):
         result["plan"].append("systemctl disable --now fstrim.timer")
+    if jpath.exists():
+        result["plan"].append(f"删除 {jpath}（仅限 tuxmend 管理的 journald drop-in）")
+    swap_plan = _restore_tuxmend_swap(state, swap_path, fstab, apply=False)
+    result["plan"].extend(swap_plan["plan"])
     if not result["plan"]:
         result["hint"] = "没有可还原的 optimize 记录"
         return result
@@ -3409,7 +3925,7 @@ def do_optimize_restore(apply=False, sysctl_file=None, state_dir=None):
         return result
     for key, value in sorted(originals.items()):
         if key in OPTIMIZE_SYSCTL and value is not None and \
-                re.fullmatch(r"[A-Za-z0-9_.-]+", str(value)):
+                re.fullmatch(r"[A-Za-z0-9_.\s-]+", str(value)):
             code, out, err = run(["sysctl", "-w", f"{key}={value}"])
             result["results"].append({"step": f"还原 {key}={value}", "code": code,
                                       "output": (out or err)[-200:]})
@@ -3432,11 +3948,690 @@ def do_optimize_restore(apply=False, sysctl_file=None, state_dir=None):
         code, out, err = run(["systemctl", "disable", "--now", "fstrim.timer"])
         result["results"].append({"step": "停用 fstrim.timer", "code": code,
                                   "output": (out or err)[-200:]})
+    if jpath.exists() and not jpath.is_symlink():
+        try:
+            ours = MANAGED_MARKER in jpath.read_text(errors="ignore")
+        except OSError:
+            ours = False
+        if ours:
+            try:
+                jpath.unlink()
+                result["results"].append({"step": f"删 {jpath}", "code": 0, "output": "已删除"})
+                if _systemd_running():
+                    run(["systemctl", "restart", "systemd-journald"], timeout=30)
+            except OSError as e:
+                result["results"].append({"step": f"删 {jpath}", "code": 1, "output": str(e)})
+        else:
+            result["results"].append({"step": f"删 {jpath}", "code": 1,
+                                      "output": "不是 tuxmend 管理的文件，拒绝删除"})
+    swap_done = _restore_tuxmend_swap(state, swap_path, fstab, apply=True)
+    result["results"].extend(swap_done["results"])
+    try:
+        _state_save(state, state_dir)
+    except OSError:
+        pass
     failed = [x for x in result["results"] if x["code"] != 0]
     result["applied"] = not failed
     if failed:
         result["error"] = "部分还原失败，看 results"
     return result
+
+
+# ================= tz / hostname：时区、NTP、主机名 =================
+COMMON_TIMEZONES = (
+    "Asia/Shanghai", "Asia/Tokyo", "Asia/Hong_Kong", "Asia/Singapore",
+    "Asia/Seoul", "Asia/Taipei", "UTC", "America/Los_Angeles",
+    "America/New_York", "Europe/London", "Europe/Berlin", "Australia/Sydney",
+)
+_TZ_RE = re.compile(r"^[A-Za-z0-9_+\-]+(?:/[A-Za-z0-9_+\-]+)+$|^UTC$|^GMT$")
+_HOSTNAME_LABEL = r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)"
+_HOSTNAME_RE = re.compile(rf"^{_HOSTNAME_LABEL}(?:\.{_HOSTNAME_LABEL})*$")
+
+
+def validate_timezone(name):
+    """校验时区名，拒绝路径穿越和 shell 注入。合法则返回规范化名字。"""
+    raw = str(name or "").strip()
+    if (not raw or len(raw) > 64 or raw.startswith(("-", "/", "."))
+            or ".." in raw or not _TZ_RE.fullmatch(raw)):
+        raise ValueError(f"时区名不合法：{name!r}，例如 Asia/Shanghai 或 UTC")
+    zone_path = Path("/usr/share/zoneinfo") / raw
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(raw)
+        return raw
+    except Exception:
+        pass
+    if zone_path.is_file() and not zone_path.is_symlink():
+        return raw
+    if raw in ("UTC", "GMT"):
+        return raw
+    raise ValueError(f"不是系统认识的时区：{raw}")
+
+
+def validate_hostname(name):
+    """RFC 1123 主机名：字母数字和连字符，标签不以连字符开头/结尾。"""
+    raw = str(name or "").strip()
+    if (not raw or len(raw) > 253 or raw.startswith("-") or raw.endswith("-")
+            or ".." in raw or not _HOSTNAME_RE.fullmatch(raw)):
+        raise ValueError(f"主机名不合法：{name!r}，需符合 RFC 1123，如 web-01.example.com")
+    if any(c in raw for c in " \t\n\r;|&$`\\\"'<>"):
+        raise ValueError(f"主机名含非法字符：{name!r}")
+    return raw
+
+
+def settings_report():
+    """只读：当前时区、NTP、主机名。"""
+    tz = None
+    ntp = None
+    synced = None
+    if which("timedatectl"):
+        _, out, _ = run(["timedatectl", "show", "-p", "Timezone",
+                         "-p", "NTP", "-p", "NTPSynchronized"], timeout=10)
+        props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        tz = props.get("Timezone")
+        ntp = props.get("NTP")
+        synced = props.get("NTPSynchronized")
+    if not tz:
+        try:
+            tz = Path("/etc/timezone").read_text(encoding="utf-8").strip()
+        except OSError:
+            tz = time.tzname[0] if time.tzname else None
+    host = platform.node()
+    if which("hostnamectl"):
+        _, out, _ = run(["hostnamectl", "--static"], timeout=5)
+        if out:
+            host = out.splitlines()[0].strip() or host
+    return {
+        "timezone": tz, "ntp": ntp, "ntp_synchronized": synced,
+        "hostname": host, "timezones": list(COMMON_TIMEZONES),
+    }
+
+
+def do_timezone(zone=None, apply=False):
+    current = settings_report()
+    result = {"applied": False, "current": current, "plan": [], "results": [],
+              "error": None, "refused": False}
+    if not zone:
+        return result
+    try:
+        zone = validate_timezone(zone)
+    except ValueError as e:
+        result.update(refused=True, error=str(e))
+        return result
+    result["plan"] = [f"timedatectl set-timezone {zone}"]
+    result["target"] = zone
+    if not _systemd_running():
+        result["plan"].append("当前环境未运行 systemd，timedatectl 不可用，无法改时区")
+        result["unsupported"] = True
+    if not apply:
+        result["hint"] = f"dry-run，未执行。确认后：sudo tuxmend tz set {zone} --apply"
+        if result.get("unsupported"):
+            result["hint"] = "当前环境未运行 systemd，无法通过 timedatectl 改时区"
+        return result
+    if os.geteuid() != 0:
+        result.update(refused=True, error="需要 root：sudo tuxmend tz set <时区> --apply")
+        return result
+    if not which("timedatectl"):
+        result.update(refused=True, error="没有 timedatectl，无法安全改时区")
+        return result
+    code, out, err = run(["timedatectl", "set-timezone", zone], timeout=15)
+    result["results"].append({"cmd": f"timedatectl set-timezone {zone}",
+                              "code": code, "output": (out or err)[-200:]})
+    result["applied"] = code == 0
+    if code != 0:
+        result["error"] = (out or err or "改时区失败")[-200:]
+    result["current"] = settings_report()
+    return result
+
+
+def do_ntp(enable=True, apply=False):
+    current = settings_report()
+    flag = "true" if enable else "false"
+    result = {"applied": False, "current": current, "enable": bool(enable),
+              "plan": [f"timedatectl set-ntp {flag}"], "results": [],
+              "error": None, "refused": False}
+    if not _systemd_running():
+        result["plan"].append("当前环境未运行 systemd，timedatectl 不可用，无法开关 NTP")
+        result["unsupported"] = True
+    if not apply:
+        result["hint"] = ("dry-run，未执行。确认后：sudo tuxmend tz ntp "
+                          + ("on" if enable else "off") + " --apply")
+        if result.get("unsupported"):
+            result["hint"] = "当前环境未运行 systemd，无法通过 timedatectl 开关 NTP"
+        return result
+    if os.geteuid() != 0:
+        result.update(refused=True, error="需要 root：sudo tuxmend tz ntp on --apply")
+        return result
+    if not which("timedatectl"):
+        result.update(refused=True, error="没有 timedatectl，无法开关 NTP")
+        return result
+    code, out, err = run(["timedatectl", "set-ntp", flag], timeout=15)
+    result["results"].append({"cmd": f"timedatectl set-ntp {flag}",
+                              "code": code, "output": (out or err)[-200:]})
+    result["applied"] = code == 0
+    if code != 0:
+        result["error"] = (out or err or "开关 NTP 失败")[-200:]
+    result["current"] = settings_report()
+    return result
+
+
+def do_hostname(name=None, apply=False):
+    current = settings_report()
+    result = {"applied": False, "current": current, "plan": [], "results": [],
+              "error": None, "refused": False}
+    if not name:
+        return result
+    try:
+        name = validate_hostname(name)
+    except ValueError as e:
+        result.update(refused=True, error=str(e))
+        return result
+    if _systemd_running() and which("hostnamectl"):
+        result["plan"] = [f"hostnamectl set-hostname {name}"]
+    elif which("hostname"):
+        result["plan"] = [f"hostname {name}"]
+        result["plan"].append("当前环境未运行 systemd，改用 hostname 命令")
+    else:
+        result["plan"] = ["当前环境没有 hostnamectl/hostname，无法改主机名"]
+        result["unsupported"] = True
+    result["target"] = name
+    if not apply:
+        result["hint"] = f"dry-run，未执行。确认后：sudo tuxmend hostname set {name} --apply"
+        if result.get("unsupported"):
+            result["hint"] = "当前环境无法改主机名"
+        return result
+    if os.geteuid() != 0:
+        result.update(refused=True, error="需要 root：sudo tuxmend hostname set <名字> --apply")
+        return result
+    if which("hostnamectl") and _systemd_running():
+        code, out, err = run(["hostnamectl", "set-hostname", name], timeout=15)
+        cmd = f"hostnamectl set-hostname {name}"
+    elif which("hostname"):
+        code, out, err = run(["hostname", name], timeout=10)
+        cmd = f"hostname {name}"
+    else:
+        result.update(refused=True, error="没有 hostnamectl/hostname，无法改主机名")
+        return result
+    result["results"].append({"cmd": cmd, "code": code, "output": (out or err)[-200:]})
+    result["applied"] = code == 0
+    if code != 0:
+        result["error"] = (out or err or "改主机名失败")[-200:]
+    result["current"] = settings_report()
+    return result
+
+
+def print_settings(r, kind="tz"):
+    cur = r.get("current") or settings_report()
+    print(f"时区 {cur.get('timezone') or '未知'}  NTP {cur.get('ntp') or '未知'}"
+          f"  同步 {cur.get('ntp_synchronized') or '未知'}  主机名 {cur.get('hostname')}")
+    for line in r.get("plan") or []:
+        print(f"计划：{line}")
+    if r.get("error"):
+        print(r["error"])
+    elif r.get("hint"):
+        print(r["hint"])
+    for res in r.get("results") or []:
+        print(f"$ {res['cmd']}  exit={res['code']}")
+
+
+# ================= mirror：测速换源 =================
+MIRROR_NAMES = ("official", "tuna", "ustc", "aliyun", "tencent")
+_APT_MAIN_HOSTS = {
+    "archive.ubuntu.com", "security.ubuntu.com", "ports.ubuntu.com",
+    "cn.archive.ubuntu.com", "deb.debian.org", "ftp.debian.org",
+    "security.debian.org", "cdn-fastly.deb.debian.org",
+    "mirrors.tuna.tsinghua.edu.cn", "mirrors.ustc.edu.cn",
+    "mirrors.aliyun.com", "mirrors.cloud.tencent.com", "mirrors.tencent.com",
+}
+_YUM_MAIN_FILES = re.compile(
+    r"^(rocky|almalinux|centos|redhat|Rocky|CentOS|AlmaLinux).*\.repo$", re.I)
+_YUM_SKIP_FILES = re.compile(
+    r"(docker|nginx|nodesource|epel|grafana|mysql|mongodb|kubernetes|nvidia)", re.I)
+_YUM_OFFICIAL_HOSTS = (
+    "dl.rockylinux.org", "mirrors.rockylinux.org", "repo.almalinux.org",
+    "mirror.centos.org", "vault.centos.org", "cdn.redhat.com",
+    "mirrors.tuna.tsinghua.edu.cn", "mirrors.ustc.edu.cn",
+    "mirrors.aliyun.com", "mirrors.cloud.tencent.com",
+)
+
+MIRROR_APT_BASE = {
+    "ubuntu": {
+        "official": "http://archive.ubuntu.com/ubuntu",
+        "tuna": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu",
+        "ustc": "https://mirrors.ustc.edu.cn/ubuntu",
+        "aliyun": "https://mirrors.aliyun.com/ubuntu",
+        "tencent": "https://mirrors.cloud.tencent.com/ubuntu",
+    },
+    "debian": {
+        "official": "http://deb.debian.org/debian",
+        "tuna": "https://mirrors.tuna.tsinghua.edu.cn/debian",
+        "ustc": "https://mirrors.ustc.edu.cn/debian",
+        "aliyun": "https://mirrors.aliyun.com/debian",
+        "tencent": "https://mirrors.cloud.tencent.com/debian",
+    },
+}
+MIRROR_YUM_BASE = {
+    "rocky": {
+        "official": "https://dl.rockylinux.org",
+        "tuna": "https://mirrors.tuna.tsinghua.edu.cn/rocky",
+        "ustc": "https://mirrors.ustc.edu.cn/rocky",
+        "aliyun": "https://mirrors.aliyun.com/rockylinux",
+        "tencent": "https://mirrors.cloud.tencent.com/rocky",
+    },
+    "almalinux": {
+        "official": "https://repo.almalinux.org/almalinux",
+        "tuna": "https://mirrors.tuna.tsinghua.edu.cn/almalinux",
+        "ustc": "https://mirrors.ustc.edu.cn/almalinux",
+        "aliyun": "https://mirrors.aliyun.com/almalinux",
+        "tencent": "https://mirrors.cloud.tencent.com/almalinux",
+    },
+    "centos": {
+        "official": "http://mirror.centos.org/centos",
+        "tuna": "https://mirrors.tuna.tsinghua.edu.cn/centos",
+        "ustc": "https://mirrors.ustc.edu.cn/centos",
+        "aliyun": "https://mirrors.aliyun.com/centos",
+        "tencent": "https://mirrors.cloud.tencent.com/centos",
+    },
+}
+
+
+def detect_mirror_family(osr=None):
+    osr = osr or read_os_release()
+    ident = (osr.get("ID") or "").lower()
+    like = (osr.get("ID_LIKE") or "").lower()
+    if ident in ("ubuntu",) or "ubuntu" in like:
+        return "ubuntu"
+    if ident in ("debian",) or ("debian" in like and "ubuntu" not in like):
+        return "debian"
+    if ident in ("rocky",):
+        return "rocky"
+    if ident in ("almalinux", "alma"):
+        return "almalinux"
+    if ident in ("centos", "rhel", "ol", "fedora") or "rhel" in like or "centos" in like:
+        return "centos" if ident != "rhel" else "centos"
+    if pkg_manager() == "apt-get":
+        return "ubuntu"
+    if pkg_manager() in ("dnf", "yum"):
+        return "rocky"
+    return None
+
+
+def _uri_host(uri):
+    try:
+        return (urllib.parse.urlsplit(uri).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def is_main_apt_uri(uri):
+    """是否发行版主源（含已换成的国内镜像），第三方源返回 False。"""
+    raw = str(uri or "").strip()
+    if not raw or raw.startswith("#"):
+        return False
+    host = _uri_host(raw)
+    if not host:
+        return False
+    if host.endswith(".archive.ubuntu.com"):
+        return True
+    if host not in _APT_MAIN_HOSTS:
+        return False
+    path = urllib.parse.urlsplit(raw).path.lower()
+    return ("ubuntu" in path or "debian" in path or path in ("", "/"))
+
+
+def parse_sources_list(text):
+    """解析传统 sources.list，返回 [{raw, kind, uri, main}]。"""
+    rows = []
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            rows.append({"raw": line, "kind": "comment", "uri": None, "main": False})
+            continue
+        m = re.match(r"^(deb(?:-src)?)\s+(\S+)\s+(.*)$", stripped)
+        if not m:
+            rows.append({"raw": line, "kind": "other", "uri": None, "main": False})
+            continue
+        uri = m.group(2)
+        rows.append({"raw": line, "kind": m.group(1), "uri": uri,
+                     "main": is_main_apt_uri(uri), "rest": m.group(3)})
+    return rows
+
+
+def rewrite_sources_list(text, new_base):
+    """只改主源 URI，第三方行原样保留。"""
+    new_base = new_base.rstrip("/")
+    out = []
+    changed = 0
+    for row in parse_sources_list(text):
+        if row.get("main") and row.get("uri"):
+            newline = f"{row['kind']} {new_base} {row.get('rest') or ''}".rstrip()
+            out.append(newline)
+            if newline != row["raw"].strip():
+                changed += 1
+        else:
+            out.append(row["raw"])
+    body = "\n".join(out)
+    if text.endswith("\n"):
+        body += "\n"
+    return body, changed
+
+
+def parse_deb822(text):
+    """按空行切 DEB822 stanza，保留注释块。"""
+    stanzas, current = [], []
+    for line in (text or "").splitlines():
+        if line.strip() == "":
+            if current:
+                stanzas.append(current)
+                current = []
+            stanzas.append([""])
+        else:
+            current.append(line)
+    if current:
+        stanzas.append(current)
+    return stanzas
+
+
+def _deb822_uris(stanza_lines):
+    uris = []
+    for line in stanza_lines:
+        if line.lower().startswith("uris:"):
+            uris.extend(line.split(":", 1)[1].split())
+    return uris
+
+
+def rewrite_deb822(text, new_base):
+    """只改主源 stanza 的 URIs，第三方 stanza 不动。"""
+    new_base = new_base.rstrip("/")
+    changed = 0
+    out_lines = []
+    for stanza in parse_deb822(text):
+        if stanza == [""]:
+            out_lines.append("")
+            continue
+        uris = _deb822_uris(stanza)
+        main = bool(uris) and all(is_main_apt_uri(u) for u in uris)
+        if main:
+            new_stanza = []
+            for line in stanza:
+                if line.lower().startswith("uris:"):
+                    new_stanza.append(f"URIs: {new_base}")
+                    if line.split(":", 1)[1].strip().rstrip("/") != new_base:
+                        changed += 1
+                else:
+                    new_stanza.append(line)
+            out_lines.extend(new_stanza)
+        else:
+            out_lines.extend(stanza)
+    body = "\n".join(out_lines)
+    if text.endswith("\n"):
+        body += "\n"
+    return body, changed
+
+
+def rewrite_yum_repo(text, family, mirror_name):
+    """改主 repo 的 baseurl/mirrorlist 主机，跳过无法识别的行。"""
+    bases = MIRROR_YUM_BASE.get(family) or MIRROR_YUM_BASE["rocky"]
+    new_base = bases.get(mirror_name) or bases["official"]
+    official = bases["official"]
+    changed = 0
+    out = []
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#") or "=" not in stripped:
+            out.append(line)
+            continue
+        key, val = stripped.split("=", 1)
+        key_l = key.strip().lower()
+        if key_l not in ("baseurl", "mirrorlist", "metalink"):
+            out.append(line)
+            continue
+        host = _uri_host(val.strip())
+        if not host or not any(host == h or host.endswith("." + h) or h in host
+                               for h in _YUM_OFFICIAL_HOSTS):
+            out.append(line)
+            continue
+        # 把官方或已知镜像前缀替换成目标镜像
+        new_val = val
+        for old in list(bases.values()) + [official]:
+            if old.rstrip("/") in new_val:
+                new_val = new_val.replace(old.rstrip("/"), new_base.rstrip("/"))
+        if new_val == val:
+            # 兜底：只换 host
+            parsed = urllib.parse.urlsplit(val.strip())
+            new_host = urllib.parse.urlsplit(new_base).hostname
+            if parsed.hostname and new_host:
+                new_val = val.replace(parsed.hostname, new_host, 1)
+        if new_val != val:
+            changed += 1
+            indent = line[:len(line) - len(line.lstrip())]
+            out.append(f"{indent}{key.strip()}={new_val.strip()}")
+        else:
+            out.append(line)
+    body = "\n".join(out)
+    if text.endswith("\n"):
+        body += "\n"
+    return body, changed
+
+
+def _probe_url(url, timeout=5):
+    start = time.monotonic()
+    req = urllib.request.Request(url, method="GET",
+                                 headers={"User-Agent": "tuxmend-mirror-test"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read(64)
+            code = getattr(resp, "status", 200)
+        ms = int((time.monotonic() - start) * 1000)
+        return {"ok": 200 <= int(code) < 400, "ms": ms, "code": int(code), "url": url}
+    except urllib.error.HTTPError as e:
+        ms = int((time.monotonic() - start) * 1000)
+        return {"ok": False, "ms": ms, "code": int(e.code),
+                "error": f"HTTP {e.code}", "url": url}
+    except urllib.error.URLError as e:
+        ms = int((time.monotonic() - start) * 1000)
+        reason = getattr(e, "reason", e)
+        text = str(reason)
+        if "timed out" in text.lower() or isinstance(reason, TimeoutError):
+            err = "超时"
+        else:
+            err = f"连接失败：{text}"
+        return {"ok": False, "ms": ms, "error": err, "url": url}
+    except TimeoutError:
+        ms = int((time.monotonic() - start) * 1000)
+        return {"ok": False, "ms": ms, "error": "超时", "url": url}
+    except Exception as e:  # noqa: BLE001
+        ms = int((time.monotonic() - start) * 1000)
+        return {"ok": False, "ms": ms, "error": f"{type(e).__name__}: {e}", "url": url}
+
+
+def _mirror_probe_url(family, mirror_name, osr=None):
+    osr = osr or read_os_release()
+    codename = osr.get("VERSION_CODENAME") or osr.get("VERSION_ID") or ""
+    if family in ("ubuntu", "debian"):
+        base = MIRROR_APT_BASE[family][mirror_name].rstrip("/")
+        if family == "ubuntu":
+            return f"{base}/dists/{codename or 'noble'}/Release"
+        return f"{base}/dists/{codename or 'stable'}/Release"
+    base = (MIRROR_YUM_BASE.get(family) or MIRROR_YUM_BASE["rocky"])[mirror_name]
+    return base.rstrip("/") + "/"
+
+
+def mirror_test(timeout=5, family=None):
+    family = family or detect_mirror_family()
+    results = []
+    if family not in MIRROR_APT_BASE and family not in MIRROR_YUM_BASE:
+        return {"family": family, "results": [], "recommended": None,
+                "error": "当前发行版暂不支持自动换源"}
+    for name in MIRROR_NAMES:
+        url = _mirror_probe_url(family, name)
+        probe = _probe_url(url, timeout=timeout)
+        probe["name"] = name
+        results.append(probe)
+    ok = [r for r in results if r.get("ok")]
+    recommended = min(ok, key=lambda x: x["ms"])["name"] if ok else None
+    return {"family": family, "results": results, "recommended": recommended,
+            "error": None if recommended else "所有镜像都测不通，先检查网络"}
+
+
+def _mirror_target_files(family, sources_list=None, sources_d=None, yum_dir=None):
+    files = []
+    if family in ("ubuntu", "debian"):
+        sl = Path(sources_list or "/etc/apt/sources.list")
+        sd = Path(sources_d or "/etc/apt/sources.list.d")
+        if sl.exists() or sl.is_symlink():
+            files.append(("sources.list", sl))
+        for name in ("ubuntu.sources", "debian.sources"):
+            p = sd / name
+            if p.exists() or p.is_symlink():
+                files.append((name, p))
+    else:
+        yd = Path(yum_dir or "/etc/yum.repos.d")
+        if yd.is_dir():
+            for p in sorted(yd.glob("*.repo")):
+                if _YUM_SKIP_FILES.search(p.name):
+                    continue
+                if _YUM_MAIN_FILES.match(p.name):
+                    files.append((p.name, p))
+    return files
+
+
+def do_mirror_set(name, apply=False, sources_list=None, sources_d=None,
+                  yum_dir=None, refresh=True, family=None):
+    name = str(name or "").strip().lower()
+    result = {"applied": False, "name": name, "plan": [], "results": [],
+              "error": None, "refused": False, "rolled_back": False,
+              "changed_files": []}
+    if name not in MIRROR_NAMES:
+        result.update(refused=True, error=f"未知镜像 {name!r}，可选：{', '.join(MIRROR_NAMES)}")
+        return result
+    family = family or detect_mirror_family()
+    result["family"] = family
+    files = _mirror_target_files(family, sources_list, sources_d, yum_dir)
+    if not files:
+        result.update(refused=True, error="没找到可改的发行版主源文件")
+        return result
+    planned = []
+    for label, path in files:
+        if path.is_symlink():
+            result.update(refused=True, error=f"{path} 是符号链接，拒绝改写")
+            return result
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError as e:
+            result.update(refused=True, error=f"读 {path} 失败：{e}")
+            return result
+        if family in ("ubuntu", "debian"):
+            base = MIRROR_APT_BASE[family][name]
+            if path.name.endswith(".sources"):
+                new, n = rewrite_deb822(text, base)
+            else:
+                new, n = rewrite_sources_list(text, base)
+        else:
+            new, n = rewrite_yum_repo(text, family, name)
+        planned.append((path, text, new, n))
+        before_uris, after_uris = [], []
+        if family in ("ubuntu", "debian"):
+            if path.name.endswith(".sources"):
+                for stanza in parse_deb822(text):
+                    before_uris.extend(u for u in _deb822_uris(stanza) if is_main_apt_uri(u))
+                for stanza in parse_deb822(new):
+                    after_uris.extend(u for u in _deb822_uris(stanza) if is_main_apt_uri(u))
+            else:
+                before_uris = [r["uri"] for r in parse_sources_list(text) if r.get("main")]
+                after_uris = [r["uri"] for r in parse_sources_list(new) if r.get("main")]
+        result["plan"].append(f"{path}：改 {n} 处主源 -> {name}")
+        pairs = list(zip(before_uris, after_uris or before_uris))
+        if not pairs and before_uris:
+            pairs = [(u, MIRROR_APT_BASE.get(family, {}).get(name, name)) for u in before_uris]
+        for old_u, new_u in pairs:
+            result["plan"].append(f"  {old_u} -> {new_u}")
+        if n:
+            result["changed_files"].append(str(path))
+    try:
+        probe = _probe_url(_mirror_probe_url(family, name), timeout=4)
+        result["reachability"] = probe
+        if not probe.get("ok"):
+            result["plan"].append(
+                f"警告：目标镜像当前不可达（{probe.get('error') or '未知原因'}）")
+    except Exception:  # noqa: BLE001
+        result["plan"].append("警告：目标镜像连通性检查失败")
+    if not apply:
+        result["hint"] = f"dry-run，未执行。确认后：sudo tuxmend mirror set {name} --apply"
+        return result
+    if os.geteuid() != 0 and sources_list is None and yum_dir is None:
+        result.update(refused=True, error=f"需要 root：sudo tuxmend mirror set {name} --apply")
+        return result
+    backups = []
+    try:
+        for path, old, new, n in planned:
+            if n == 0:
+                continue
+            bak = backup_file(str(path))
+            backups.append((path, old, bak))
+            _atomic_write(path, new, mode=0o644)
+            result["results"].append({"step": f"写 {path}", "code": 0,
+                                      "output": f"备份 {bak}"})
+    except OSError as e:
+        for path, old, _bak in backups:
+            try:
+                _atomic_write(path, old, mode=0o644)
+            except OSError:
+                pass
+        result.update(refused=True, rolled_back=True, error=f"写入失败已回滚：{e}")
+        return result
+    if refresh:
+        pm = pkg_manager()
+        if pm == "apt-get":
+            cmd = ["apt-get", "update"]
+        elif pm in ("dnf", "yum"):
+            cmd = [pm, "makecache"]
+        else:
+            cmd = None
+        if cmd:
+            code, out, err = run(cmd, timeout=300)
+            result["results"].append({"step": " ".join(cmd), "code": code,
+                                      "output": (out or err)[-400:]})
+            if code != 0:
+                for path, old, _bak in backups:
+                    try:
+                        _atomic_write(path, old, mode=0o644)
+                    except OSError:
+                        pass
+                result.update(applied=False, rolled_back=True, refused=True,
+                              error="刷新软件源失败，已回滚原配置")
+                return result
+    result["applied"] = True
+    return result
+
+
+def print_mirror(r):
+    rows = r.get("results") or []
+    if rows and isinstance(rows[0], dict) and "ms" in rows[0]:
+        print(f"发行版家族：{r.get('family')}")
+        for item in rows:
+            if "name" in item and "ms" in item:
+                flag = "通" if item.get("ok") else "不通"
+                reason = ""
+                if not item.get("ok"):
+                    reason = "  " + (item.get("error") or (f"HTTP {item['code']}" if item.get("code") else "未知原因"))
+                print(f"  {item['name']:10} {flag}  {item.get('ms')} ms  {item.get('url')}{reason}")
+        if r.get("recommended"):
+            print(f"推荐：{r['recommended']}（延迟最低且连通）")
+        if r.get("error"):
+            print(r["error"])
+        return
+    for line in r.get("plan") or []:
+        print(f"计划：{line}")
+    if r.get("error"):
+        print(r["error"])
+    elif r.get("hint"):
+        print(r["hint"])
+    if r.get("rolled_back"):
+        print("已回滚原软件源配置")
+    for res in r.get("results") or []:
+        if "step" in res:
+            print(f"[{res['step']}] exit={res['code']} {res.get('output') or ''}")
 
 
 # =====================================================================
@@ -3452,11 +4647,16 @@ _WEB_DOCTOR_CACHE_SECONDS = 60
 _WEB_ROUTES = (
     "/", "/api/session", "/api/doctor", "/api/monitor", "/api/ports", "/api/audit",
     "/api/clean", "/api/update", "/api/optimize", "/api/startup", "/api/fleet",
-    "/api/logins", "/api/audit-log",
+    "/api/logins", "/api/audit-log", "/api/notify", "/api/settings", "/api/mirror",
 )
 _WEB_WRITE_ACTIONS = {
-    "clean", "update", "optimize", "optimize_restore",
-    "startup_disable", "startup_enable", "fleet_check",
+    "clean", "clean_docker", "update", "update_all", "optimize", "optimize_restore",
+    "startup_disable", "startup_enable", "fleet_check", "fleet_add", "fleet_remove",
+    "notify_save", "notify_test", "tz_set", "ntp_on", "hostname_set",
+    "mirror_set", "auto_update_on", "auto_update_off",
+}
+_WEB_USER_ACTIONS = {
+    "fleet_check", "fleet_add", "fleet_remove", "notify_save", "notify_test",
 }
 _WEB_CSP = ("default-src 'none'; style-src 'unsafe-inline'; "
             "script-src 'unsafe-inline'; connect-src 'self'; "
@@ -3532,9 +4732,59 @@ def _web_doctor_cached(server, refresh=False):
 
 def _web_safe_actions_for_check(check):
     name = str((check or {}).get("name") or "")
-    if name == "系统更新" and check.get("level") != "green":
+    level = (check or {}).get("level")
+    detail = str((check or {}).get("detail") or "")
+    systemd_ok = bool(_systemd_running())
+    apt_unknown = ("软件源索引为空" in detail or "尚未更新缓存" in detail
+                   or "待更新 未知" in detail)
+    if name == "系统更新" and level != "green":
+        if apt_unknown:
+            return None
+        if "自动安全更新未开启" in detail and "待更新" not in detail.split("；")[0]:
+            return "auto_update_on" if systemd_ok else None
         return "update"
+    if name == "磁盘" and level != "green":
+        return "clean"
+    if name == "时间同步" and level != "green":
+        if (not systemd_ok) or "未运行 systemd" in detail or "D-Bus" in detail:
+            return None
+        return "ntp_on"
+    if name == "其他安全巡检" and "自动安全更新" in detail:
+        return "auto_update_on" if systemd_ok else None
+    if name == "系统优化" and level != "green":
+        return "optimize"
     return None
+
+
+def _fmt_pending_count(value):
+    return "未知" if value is None else str(value)
+
+
+def _plain_preview(title, lines, warning=None):
+    text = title + "\n\n" + "\n".join(str(x) for x in lines if x)
+    if warning:
+        text += "\n\n注意：" + warning
+    return text
+
+
+def _notify_form_save(params):
+    current = notify_load()
+    merged = dict(current)
+    mapping = {
+        "webhook": "webhook",
+        "wecom_webhook": "wecom_webhook",
+        "telegram_bot_token": "telegram_bot_token",
+        "telegram_chat_id": "telegram_chat_id",
+    }
+    for src, dest in mapping.items():
+        if src not in params:
+            continue
+        val = str(params.get(src) or "").strip()
+        if not val or val == "已配置":
+            continue
+        merged[dest] = val
+    notify_save(merged)
+    return notify_redact(notify_load())
 
 
 def _web_preview_action(action, params=None):
@@ -3543,36 +4793,159 @@ def _web_preview_action(action, params=None):
         raise ValueError(f"不支持的操作：{action}")
     if action == "clean":
         plan = do_clean(apply=False)
-        return {"action": action, "title": "清理缓存和旧日志",
+        lines = [f"{p.get('label')} {p.get('path')}" for p in plan.get("plan") or []]
+        lines.append("将执行：" + "；".join(plan.get("actions") or []))
+        return {"action": action, "title": "一键清理",
                 "plan": plan, "needs_root": True,
-                "warning": "不会 autoremove，也不会清 ~/.cache"}
+                "plain": _plain_preview("准备清理缓存和旧日志，不会删你的业务数据。",
+                                        lines, plan.get("note")),
+                "warning": "不会 autoremove，也不会清 ~/.cache；Docker 需单独确认"}
+    if action == "clean_docker":
+        plan = do_clean(apply=False, docker=True)
+        docker = plan.get("docker") or {}
+        lines = [f"悬空镜像 {docker.get('dangling_count') or 0} 个",
+                 "将执行 docker builder prune 和 docker image prune",
+                 "不删正在使用的容器、镜像和数据卷"]
+        return {"action": action, "title": "清理 Docker 无用缓存",
+                "plan": plan, "needs_root": True,
+                "plain": _plain_preview("只回收 Docker 构建缓存和悬空镜像。", lines),
+                "warning": "绝不删除数据卷和正在使用的容器"}
     if action == "update":
         plan = do_update(apply=False)
-        return {"action": action, "title": "仅安装安全更新",
+        check = plan.get("check") or {}
+        if check.get("pending_updates") is None or check.get("apt_lists_ready") is False:
+            lines = ["未知（软件源索引为空，请先执行 apt update）",
+                     "索引刷新前不能判断有多少安全补丁"]
+        else:
+            lines = [f"待更新 {_fmt_pending_count(check.get('pending_updates'))} 个，"
+                     f"其中安全更新 {_fmt_pending_count(check.get('security_updates'))} 个",
+                     "待更新包：" + (", ".join((check.get("pending_packages") or [])[:15]) or "无"),
+                     "只装安全补丁，不会自动重启机器"]
+        return {"action": action, "title": "一键打安全补丁",
                 "plan": plan, "needs_root": True,
+                "plain": _plain_preview("准备安装安全补丁。", lines, plan.get("hint")),
                 "warning": "永不自动重启；安全门不过会拒绝执行"}
-    if action == "optimize":
-        plan = do_optimize(apply=False)
-        return {"action": action, "title": "应用可逆系统优化",
+    if action == "update_all":
+        plan = do_update(apply=False, upgrade_all=True)
+        check = plan.get("check") or {}
+        if check.get("pending_updates") is None or check.get("apt_lists_ready") is False:
+            lines = ["未知（软件源索引为空，请先执行 apt update）",
+                     "索引刷新前不能做全部系统更新"]
+        else:
+            lines = [f"将安装全部待更新包，约 {_fmt_pending_count(check.get('pending_updates'))} 个",
+                     "部分服务可能会短暂重启",
+                     "机器本身不会被自动重启"]
+        return {"action": action, "title": "全部系统更新",
                 "plan": plan, "needs_root": True,
-                "warning": "只动 swappiness / somaxconn / BBR / fstrim"}
+                "plain": _plain_preview("这是次级选项：全部系统更新。", lines,
+                                        "可能短暂重启服务，请确认业务能接受"),
+                "warning": "需显式确认；永不自动重启机器"}
+    if action == "optimize":
+        only = params.get("only")
+        plan = do_optimize(apply=False, only=only)
+        lines = []
+        for item in (plan.get("report") or {}).get("suggestions") or []:
+            lines.append(f"{item.get('name')}：{item.get('current')} → {item.get('recommended')}。{item.get('plain') or item.get('detail')}")
+        if not lines:
+            lines = ["当前没有需要改的优化项"]
+        return {"action": action, "title": "一键加速优化",
+                "plan": plan, "needs_root": True,
+                "plain": _plain_preview("准备应用可逆优化，改前会记下原值。", lines),
+                "warning": "只动可逆项，可一键还原"}
     if action == "optimize_restore":
         plan = do_optimize_restore(apply=False)
         return {"action": action, "title": "还原 optimize 原值",
                 "plan": plan, "needs_root": True,
-                "warning": "按 state.json 记录还原，不碰其他 sysctl"}
+                "plain": _plain_preview("准备把优化项还原成改之前的值。",
+                                        plan.get("plan") or ["没有可还原记录"]),
+                "warning": "按 state.json 记录还原，不碰其他配置"}
     if action in ("startup_disable", "startup_enable"):
         unit = params.get("unit")
         verb = "disable" if action.endswith("disable") else "enable"
         plan = do_startup(verb, unit, apply=False)
         return {"action": action, "title": f"{verb} {unit}",
                 "plan": plan, "needs_root": True, "unit": unit,
+                "plain": _plain_preview(f"准备 {verb} {unit}", plan.get("plan") or []),
                 "warning": "核心服务会被白名单拦截"}
     if action == "fleet_check":
         plan = {"hosts": fleet_list(), "note": "只读 SSH 巡检，不改远程机器"}
-        return {"action": action, "title": "刷新多机巡检",
+        return {"action": action, "title": "立即巡检",
                 "plan": plan, "needs_root": False,
+                "plain": _plain_preview("准备巡检你登记过的机器。",
+                                        [f"{h.get('name')} {h.get('host')}" for h in plan["hosts"]] or ["还没登记机器"]),
                 "warning": "只会连接你自己登记的机器"}
+    if action == "fleet_add":
+        name, host = params.get("name"), params.get("host")
+        user, port = params.get("user"), params.get("port") or 22
+        ident = params.get("identity_file")
+        _fleet_validate(name, host, user, port)
+        _fleet_identity_file(ident)
+        lines = [f"别名 {name}", f"地址 {host}:{port}", f"用户 {user or '默认'}",
+                 f"密钥 {ident or '默认'}"]
+        return {"action": action, "title": "新增多机主机",
+                "plan": {"name": name, "host": host}, "needs_root": False,
+                "plain": _plain_preview("准备把这台机器加入巡检清单。", lines),
+                "warning": "只存连接信息，不存密码"}
+    if action == "fleet_remove":
+        name = params.get("name")
+        if not name:
+            raise ValueError("删除主机需要 name")
+        return {"action": action, "title": f"删除主机 {name}",
+                "plan": {"name": name}, "needs_root": False,
+                "plain": _plain_preview(f"准备从清单里去掉 {name}。", ["不会改远程机器"]),
+                "warning": "只删本机登记，不动对方系统"}
+    if action == "notify_save":
+        redacted = {k: ("已填写" if params.get(k) else "未改")
+                    for k in ("webhook", "wecom_webhook", "telegram_bot_token", "telegram_chat_id")}
+        return {"action": action, "title": "保存告警配置",
+                "plan": redacted, "needs_root": False,
+                "plain": _plain_preview("准备把告警推送配置写到本机。",
+                                        [f"{k}：{v}" for k, v in redacted.items()],
+                                        "密钥不会在页面上回显"),
+                "warning": "写入 ~/.config/tuxmend/notify.json，权限 0600"}
+    if action == "notify_test":
+        return {"action": action, "title": "发送测试消息",
+                "plan": notify_redact(notify_load()), "needs_root": False,
+                "plain": _plain_preview("准备按已保存的渠道发一条测试消息。",
+                                        ["内容：tuxmend 面板测试消息"]),
+                "warning": "不会在日志里写密钥"}
+    if action == "tz_set":
+        zone = validate_timezone(params.get("timezone"))
+        plan = do_timezone(zone, apply=False)
+        return {"action": action, "title": f"设置时区 {zone}",
+                "plan": plan, "needs_root": True,
+                "plain": _plain_preview(f"准备把时区改成 {zone}。", plan.get("plan") or []),
+                "warning": "只改系统时区"}
+    if action == "ntp_on":
+        plan = do_ntp(True, apply=False)
+        return {"action": action, "title": "开启 NTP 校时",
+                "plan": plan, "needs_root": True,
+                "plain": _plain_preview("准备打开网络自动对时。", plan.get("plan") or []),
+                "warning": "时间不准会影响证书和日志"}
+    if action == "hostname_set":
+        name = validate_hostname(params.get("hostname"))
+        plan = do_hostname(name, apply=False)
+        return {"action": action, "title": f"修改主机名 {name}",
+                "plan": plan, "needs_root": True,
+                "plain": _plain_preview(f"准备把主机名改成 {name}。", plan.get("plan") or []),
+                "warning": "主机名必须符合 RFC 1123"}
+    if action == "mirror_set":
+        name = str(params.get("name") or "").strip().lower()
+        plan = do_mirror_set(name, apply=False)
+        return {"action": action, "title": f"切换软件源到 {name}",
+                "plan": plan, "needs_root": True,
+                "plain": _plain_preview(f"准备把发行版主源换成 {name}。",
+                                        plan.get("plan") or [plan.get("error") or ""],
+                                        "第三方源不会动；失败会自动回滚"),
+                "warning": "只改官方主源，失败自动回滚"}
+    if action in ("auto_update_on", "auto_update_off"):
+        enable = action.endswith("on")
+        plan = do_auto_update(enable, apply=False)
+        return {"action": action, "title": "开启自动安全更新" if enable else "关闭自动安全更新",
+                "plan": plan, "needs_root": True,
+                "plain": _plain_preview(plan.get("hint") or "准备调整自动安全更新。",
+                                        plan.get("plan") or []),
+                "warning": "不会自动重启机器"}
     raise ValueError(f"不支持的操作：{action}")
 
 
@@ -3580,10 +4953,14 @@ def _web_apply_action(action, params=None):
     params = params or {}
     if action == "clean":
         return do_clean(apply=True)
+    if action == "clean_docker":
+        return do_clean(apply=True, docker=True)
     if action == "update":
         return do_update(apply=True)
+    if action == "update_all":
+        return do_update(apply=True, upgrade_all=True)
     if action == "optimize":
-        return do_optimize(apply=True)
+        return do_optimize(apply=True, only=params.get("only"))
     if action == "optimize_restore":
         return do_optimize_restore(apply=True)
     if action in ("startup_disable", "startup_enable"):
@@ -3591,6 +4968,29 @@ def _web_apply_action(action, params=None):
         return do_startup(verb, params.get("unit"), apply=True)
     if action == "fleet_check":
         return fleet_check()
+    if action == "fleet_add":
+        return {"applied": True, "host": fleet_add(
+            params.get("name"), params.get("host"), params.get("user"),
+            params.get("port") or 22, params.get("identity_file"))}
+    if action == "fleet_remove":
+        ok = fleet_remove(params.get("name"))
+        return {"applied": ok, "error": None if ok else "没找到这台机器"}
+    if action == "notify_save":
+        return {"applied": True, "config": _notify_form_save(params)}
+    if action == "notify_test":
+        return notify_send("tuxmend 面板测试消息")
+    if action == "tz_set":
+        return do_timezone(params.get("timezone"), apply=True)
+    if action == "ntp_on":
+        return do_ntp(True, apply=True)
+    if action == "hostname_set":
+        return do_hostname(params.get("hostname"), apply=True)
+    if action == "mirror_set":
+        return do_mirror_set(params.get("name"), apply=True)
+    if action == "auto_update_on":
+        return do_auto_update(True, apply=True)
+    if action == "auto_update_off":
+        return do_auto_update(False, apply=True)
     raise ValueError(f"不支持的操作：{action}")
 
 
@@ -3613,6 +5013,7 @@ h1{font-size:22px;margin:0 0 4px}
 .green{color:#1a9e4b}.yellow{color:#d99400}.red{color:#d92d20}
 ul.checks{list-style:none;margin:0;padding:0}
 ul.checks li{padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
+ul.checks li .btn, ul.checks li button{margin-left:8px;vertical-align:middle}
 code{display:block;margin-top:4px;background:var(--bg);border-radius:6px;padding:6px 8px;font-size:12px;white-space:pre-wrap;word-break:break-all}
 .row{display:flex;justify-content:space-between;gap:8px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
 .banner{padding:10px 12px;border-radius:8px;background:#fff4d6;color:#6a4b00;margin:10px 0}
@@ -3623,6 +5024,13 @@ code{display:block;margin-top:4px;background:var(--bg);border-radius:6px;padding
 pre{white-space:pre-wrap;word-break:break-all;background:var(--bg);padding:10px;border-radius:8px;font-size:12px}
 .hidden{display:none}
 body[data-readonly="1"] .ops, body[data-readonly="1"] [data-action]{display:none}
+.quick{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:14px 0}
+.quick button{padding:16px 12px;font-size:16px;font-weight:700;border-radius:12px}
+label{display:block;font-size:13px;margin:8px 0 4px;color:var(--muted)}
+input,select{width:100%;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text)}
+input[type=checkbox]{width:auto;padding:0;margin:0 6px 0 0;vertical-align:middle;flex:none}
+label.inline,.opt-card label{display:inline-flex;align-items:center;justify-content:flex-start;gap:6px;margin:8px 0 0;color:var(--text);width:auto}
+.opt-card{border:1px solid var(--line);border-radius:10px;padding:10px;margin:8px 0}
 """
 
 _WEB_JS = r"""
@@ -3662,6 +5070,10 @@ _WEB_JS = r"""
     pending = confirmId;
     modal.classList.add('show');
   }
+  function formVal(id){
+    var n = document.getElementById(id);
+    return n ? n.value : '';
+  }
   document.getElementById('modal-cancel').onclick = function(){ modal.classList.remove('show'); pending = null; };
   document.getElementById('modal-ok').onclick = function(){
     if (!pending) return;
@@ -3674,12 +5086,45 @@ _WEB_JS = r"""
   function preview(action, params){
     if (readonly) return;
     api('/api/preview', {method:'POST', body:{action: action, params: params || {}}}).then(function(r){
-      openModal(r.title || action, JSON.stringify(r, null, 2), r.confirm_id);
+      openModal(r.title || action, r.plain || JSON.stringify(r, null, 2), r.confirm_id);
     }).catch(function(e){ alert(e.message); });
   }
   document.querySelectorAll('[data-action]').forEach(function(btn){
-    btn.addEventListener('click', function(){ preview(btn.getAttribute('data-action')); });
+    btn.addEventListener('click', function(){
+      var action = btn.getAttribute('data-action');
+      var params = {};
+      if (action === 'optimize'){
+        var picked = [];
+        document.querySelectorAll('.opt-pick:checked').forEach(function(c){ picked.push(c.value); });
+        if (picked.length) params.only = picked.join(',');
+      }
+      if (action === 'tz_set') params.timezone = formVal('tz-select');
+      if (action === 'hostname_set') params.hostname = formVal('hostname-input');
+      if (action === 'mirror_set') params.name = formVal('mirror-select');
+      if (action === 'notify_save'){
+        params.webhook = formVal('notify-webhook');
+        params.wecom_webhook = formVal('notify-wecom');
+        params.telegram_bot_token = formVal('notify-tg-token');
+        params.telegram_chat_id = formVal('notify-tg-chat');
+      }
+      if (action === 'fleet_add'){
+        params.name = formVal('fleet-name');
+        params.host = formVal('fleet-host');
+        params.port = formVal('fleet-port') || '22';
+        params.user = formVal('fleet-user');
+        params.identity_file = formVal('fleet-identity');
+      }
+      if (action === 'update_all' && !document.getElementById('update-all-confirm').checked){
+        alert('全部系统更新需要先勾选确认：可能短暂重启服务');
+        return;
+      }
+      preview(action, params);
+    });
   });
+  var doctorBtn = document.getElementById('quick-doctor');
+  if (doctorBtn) doctorBtn.onclick = function(){
+    api('/api/doctor?refresh=1').then(refreshAll).catch(refreshAll);
+  };
   function fillList(id, rows, render){
     var box = document.getElementById(id);
     if (!box) return;
@@ -3695,9 +5140,15 @@ _WEB_JS = r"""
         var li = el('li');
         li.appendChild(el('strong', null, ch.name || ''));
         li.appendChild(document.createTextNode('：' + (ch.detail || '')));
-        if (ch.fix_cmd) li.appendChild(el('code', null, ch.fix_cmd));
+        var aptHint = /软件源索引为空|尚未更新缓存/.test(ch.detail || '');
+        if (aptHint) li.appendChild(el('span', 'muted', ' 需先 apt update'));
+        var lockout = /SSH|防火墙/.test(ch.name || '');
+        if (ch.fix_cmd && (readonly || lockout || !ch.web_action || aptHint)) li.appendChild(el('code', null, ch.fix_cmd));
         if (!readonly && ch.web_action){
-          var b = el('button', 'btn', '预览并修复');
+          var labels = {clean:'预览并清理', update:'预览并打安全补丁', optimize:'预览并优化',
+                        ntp_on:'预览并开启 NTP', auto_update_on:'预览并开启自动更新',
+                        mirror_set:'预览并换源', tz_set:'预览并改时区'};
+          var b = el('button', 'btn', labels[ch.web_action] || '预览并修复');
           b.onclick = function(){ preview(ch.web_action); };
           li.appendChild(b);
         }
@@ -3710,15 +5161,42 @@ _WEB_JS = r"""
     }).catch(function(){});
     api('/api/update').then(function(d){
       var c = d.check || {};
-      document.getElementById('update-sum').textContent =
-        '待更新 ' + (c.pending_updates == null ? '?' : c.pending_updates) +
-        '，安全更新 ' + (c.security_updates == null ? '?' : c.security_updates) +
-        '，重启 ' + ((c.reboot && c.reboot.required) ? '需要' : '不需要');
+      var unknown = c.pending_updates == null || c.security_updates == null || c.apt_lists_ready === false;
+      document.getElementById('update-sum').textContent = unknown
+        ? '未知（软件源索引为空，请先执行 apt update）'
+        : ('待更新 ' + c.pending_updates + '，安全更新 ' + c.security_updates +
+           '，重启 ' + ((c.reboot && c.reboot.required) ? '需要' : '不需要'));
     }).catch(function(){});
     api('/api/optimize').then(function(d){
       fillList('optimize-items', (d.report && d.report.items) || [], function(it){
-        var div = el('div', 'row');
-        div.appendChild(el('span', null, (it.name||'') + ' 现=' + (it.current==null?'?':it.current) + ' 目标=' + (it.recommended||'-')));
+        var div = el('div', 'opt-card');
+        var title = it.name || '';
+        var rec = it.recommended;
+        var detail = String(it.detail || '') + ' ' + String(rec || '');
+        var already = it.status === 'ok' && (detail.indexOf('已达标') >= 0 || detail.indexOf('保持原值') >= 0 || detail.indexOf('够用') >= 0 || detail.indexOf('已较低') >= 0);
+        if (!it.id || it.status === 'info'){
+          title = it.name || '';
+        } else if (already){
+          title += '  已达标，保持原值不变';
+        } else if (it.current == null && (rec == null || rec === '' || rec === '-')){
+          title += '  当前未设置';
+        } else if (it.current == null){
+          title += '  当前未设置 → 目标 ' + rec;
+        } else if (rec == null || rec === '' || rec === '-'){
+          title += '  当前 ' + it.current;
+        } else {
+          title += '  当前 ' + it.current + ' → 目标 ' + rec;
+        }
+        div.appendChild(el('strong', null, title));
+        div.appendChild(el('div', 'muted', it.plain || it.detail || ''));
+        if (!readonly && it.id && it.status === 'suggest'){
+          var lab = el('label');
+          var ck = document.createElement('input');
+          ck.type = 'checkbox'; ck.className = 'opt-pick'; ck.value = it.id; ck.checked = true;
+          lab.appendChild(ck);
+          lab.appendChild(document.createTextNode('应用这一项'));
+          div.appendChild(lab);
+        }
         return div;
       });
     }).catch(function(){});
@@ -3738,12 +5216,77 @@ _WEB_JS = r"""
     api('/api/fleet').then(function(d){
       fillList('fleet-hosts', d.hosts || [], function(h){
         var div = el('div', 'row');
-        div.appendChild(el('span', null, (h.name||'') + ' ' + (h.host||'')));
+        div.appendChild(el('span', null, (h.name||'') + ' ' + (h.host||'') + ':' + (h.port||22)));
+        if (!readonly){
+          var b = el('button', 'btn ghost', '删除');
+          b.onclick = function(){ preview('fleet_remove', {name: h.name}); };
+          div.appendChild(b);
+        }
         return div;
       });
     }).catch(function(){});
+    api('/api/notify').then(function(d){
+      var c = d.config || {};
+      var hint = document.getElementById('notify-status');
+      if (hint) hint.textContent = '当前：Webhook ' + (c.webhook || '未配置') +
+        '；企业微信 ' + (c.wecom_webhook || '未配置') +
+        '；Telegram ' + (c.telegram_bot_token || '未配置');
+    }).catch(function(){});
+    api('/api/settings').then(function(d){
+      var box = document.getElementById('settings-sum');
+      if (box) box.textContent = '时区 ' + (d.timezone||'?') + ' · NTP ' + (d.ntp||'?') + ' · 主机名 ' + (d.hostname||'?');
+      var sel = document.getElementById('tz-select');
+      if (sel && d.timezones){
+        sel.textContent = '';
+        var zones = d.timezones.slice();
+        if (d.timezone && zones.indexOf(d.timezone) < 0) zones.unshift(d.timezone);
+        zones.forEach(function(z){
+          var o = document.createElement('option');
+          o.value = z; o.textContent = z;
+          if (z === d.timezone) o.selected = true;
+          sel.appendChild(o);
+        });
+      }
+      var hn = document.getElementById('hostname-input');
+      if (hn && d.hostname) hn.value = d.hostname;
+    }).catch(function(){});
+    api('/api/mirror').then(function(d){
+      var box = document.getElementById('mirror-sum');
+      if (!box) return;
+      var rec = d.recommended ? ('推荐 ' + d.recommended) : (d.error || '');
+      box.textContent = (d.family || '') + ' ' + rec;
+    }).catch(function(){});
+    api('/api/update').then(function(d){
+      var c = d.check || {};
+      var pkgs = document.getElementById('update-pkgs');
+      if (pkgs){
+        if (c.pending_updates == null || c.apt_lists_ready === false){
+          pkgs.textContent = '';
+        } else {
+          pkgs.textContent = '待更新包：' + ((c.pending_packages||[]).slice(0,20).join(', ') || '无');
+        }
+      }
+      var au = document.getElementById('auto-update-sum');
+      if (au) au.textContent = ((c.auto_update||{}).detail) || '';
+      var unknown = c.pending_updates == null || c.apt_lists_ready === false;
+      document.querySelectorAll('[data-panel="update"] [data-action="update"], [data-panel="update"] [data-action="update_all"]').forEach(function(btn){
+        btn.style.display = unknown ? 'none' : '';
+      });
+    }).catch(function(){});
+    api('/api/clean').then(function(d){
+      var dk = document.getElementById('docker-sum');
+      if (!dk) return;
+      var info = d.docker || {};
+      dk.textContent = info.available ? ('Docker 悬空镜像 ' + (info.dangling_count||0) + ' 个，构建缓存可单独清理') : (info.note || '');
+    }).catch(function(){});
     api('/api/logins').then(function(d){
-      document.getElementById('login-sum').textContent =
+      var box = document.getElementById('login-sum');
+      if (!box) return;
+      if (d.unreadable || !(d.sources||[]).length){
+        box.textContent = d.note || '无权读取或无登录日志';
+        return;
+      }
+      box.textContent =
         '成功 IP ' + ((d.success_ips||[]).join(', ') || '无') +
         '；暴破 ' + ((d.bruteforce||[]).map(function(x){return x.ip+'×'+x.count;}).join(', ') || '无');
     }).catch(function(){});
@@ -3761,6 +5304,19 @@ _WEB_JS = r"""
   };
   var fleetBtn = document.getElementById('fleet-refresh');
   if (fleetBtn) fleetBtn.onclick = function(){ preview('fleet_check'); };
+  var mirrorTest = document.getElementById('mirror-test');
+  if (mirrorTest) mirrorTest.onclick = function(){
+    api('/api/mirror?test=1').then(function(d){
+      var box = document.getElementById('mirror-sum');
+      if (!box) return;
+      var lines = (d.results || []).map(function(x){
+        var line = x.name + ' ' + (x.ok ? '通' : '不通') + ' ' + x.ms + 'ms';
+        if (!x.ok) line += ' ' + (x.error || (x.code ? ('HTTP ' + x.code) : '未知原因'));
+        return line;
+      });
+      box.textContent = lines.join('；') + (d.recommended ? '；推荐 ' + d.recommended : '');
+    }).catch(function(e){ alert(e.message); });
+  };
   refreshAll();
 })();
 """
@@ -3777,9 +5333,17 @@ def _web_render_home(doc, mon, ports, session=None):
         ch = dict(ch)
         if action:
             ch["web_action"] = action
-        fix = f"<code>{esc(ch.get('fix_cmd'))}</code>" if ch.get("fix_cmd") else ""
+        lockout = ("SSH" in str(ch.get("name") or "")) or ("防火墙" in str(ch.get("name") or ""))
+        apt_hint = ("软件源索引为空" in str(ch.get("detail") or "")
+                    or "尚未更新缓存" in str(ch.get("detail") or ""))
+        show_cmd = ch.get("fix_cmd") and (lockout or not action or session.get("readonly") or apt_hint)
+        fix = f"<code>{esc(ch.get('fix_cmd'))}</code>" if show_cmd else ""
+        hint = ' <span class="muted">需先 apt update</span>' if apt_hint else ""
+        btn = ""
+        if action and not session.get("readonly"):
+            btn = f'<button class="btn" data-action="{esc(action)}" type="button">预览并处理</button>'
         checks_html.append(
-            f'<li><strong>{esc(ch.get("name"))}</strong>：{esc(ch.get("detail"))}{fix}</li>')
+            f'<li><strong>{esc(ch.get("name"))}</strong>：{esc(ch.get("detail"))}{hint}{fix}{btn}</li>')
     mem = mon.get("memory") or {}
     mem_pct = _web_pct(mem.get("used_percent"))
     readonly = "1" if session.get("readonly") else "0"
@@ -3804,18 +5368,28 @@ def _web_render_home(doc, mon, ports, session=None):
 <h1>tuxmend 安全操作面板</h1>
 <div class="sub">{esc(mon.get("host"))} · {esc(mon.get("os"))} · 默认只监听本机，写操作需两步确认</div>
 {readonly_banner}{root_banner}
+<div class="quick ops">
+<button class="btn" id="quick-doctor" type="button">一键体检</button>
+<button class="btn" data-action="clean" type="button">一键清理</button>
+<button class="btn" data-action="update" type="button">一键打安全补丁</button>
+<button class="btn" data-action="optimize" type="button">一键加速优化</button>
+</div>
 <div class="tabs">
 <button data-tab="doctor" type="button">体检</button>
 <button class="ghost" data-tab="clean" type="button">清理</button>
 <button class="ghost" data-tab="update" type="button">补丁</button>
 <button class="ghost" data-tab="optimize" type="button">优化</button>
+<button class="ghost" data-tab="settings" type="button">设置</button>
+<button class="ghost" data-tab="mirror" type="button">换源</button>
+<button class="ghost" data-tab="notify" type="button">告警</button>
 <button class="ghost" data-tab="startup" type="button">自启</button>
 <button class="ghost" data-tab="fleet" type="button">多机</button>
 <button class="ghost" data-tab="logins" type="button">登录</button>
 <button class="ghost" data-tab="audit" type="button">审计</button>
 </div>
 <section class="card" data-panel="doctor">
-<div><span id="score" class="score {level}">{esc(doc.get("score", "?"))}</span><small>/100</small></div>
+<div><span id="score" class="score {level}">{esc(doc.get("score", "?"))}</span><small>/100 综合健康分</small></div>
+<div class="muted">安全审计分 {esc(doc.get("audit_score") if doc.get("audit_score") is not None else "未知")}/100</div>
 <div id="conclusion">{esc(doc.get("conclusion"))}</div>
 <p><button class="btn" id="refresh" type="button">刷新体检</button></p>
 <ul class="checks" id="checks">{''.join(checks_html)}</ul>
@@ -3824,18 +5398,65 @@ def _web_render_home(doc, mon, ports, session=None):
 <h2>清理中心</h2>
 <p id="clean-sum" class="muted"></p>
 <div id="clean-plan"></div>
-<p class="ops"><button class="btn" data-action="clean" type="button">预览并清理</button></p>
+<p id="docker-sum" class="muted"></p>
+<p class="ops"><button class="btn" data-action="clean" type="button">预览并清理</button>
+<button class="btn ghost" data-action="clean_docker" type="button">预览并清理 Docker 缓存</button></p>
 </section>
 <section class="card hidden" data-panel="update">
 <h2>安全补丁</h2>
 <p id="update-sum" class="muted"></p>
+<p id="update-pkgs" class="muted"></p>
+<p id="auto-update-sum" class="muted"></p>
 <p class="ops"><button class="btn" data-action="update" type="button">预览并安装安全更新</button></p>
+<p class="ops"><label class="inline"><input id="update-all-confirm" type="checkbox"> 我知道全部系统更新可能短暂重启服务</label>
+<button class="btn ghost" data-action="update_all" type="button">预览并全部更新</button></p>
+<p class="ops"><button class="btn" data-action="auto_update_on" type="button">开启自动安全更新</button>
+<button class="btn ghost" data-action="auto_update_off" type="button">关闭自动安全更新</button></p>
 </section>
 <section class="card hidden" data-panel="optimize">
 <h2>系统优化</h2>
 <div id="optimize-items"></div>
-<p class="ops"><button class="btn" data-action="optimize" type="button">预览并应用</button>
-<button class="btn ghost" data-action="optimize_restore" type="button">预览并还原</button></p>
+<p class="ops"><button class="btn" data-action="optimize" type="button">预览并应用所选</button>
+<button class="btn ghost" data-action="optimize_restore" type="button">预览并全部还原</button></p>
+</section>
+<section class="card hidden" data-panel="settings">
+<h2>基础设置</h2>
+<p id="settings-sum" class="muted"></p>
+<label>时区</label>
+<select id="tz-select"></select>
+<p class="ops"><button class="btn" data-action="tz_set" type="button">预览并改时区</button>
+<button class="btn ghost" data-action="ntp_on" type="button">预览并开启 NTP</button></p>
+<label>主机名</label>
+<input id="hostname-input" type="text" maxlength="253">
+<p class="ops"><button class="btn" data-action="hostname_set" type="button">预览并改主机名</button></p>
+</section>
+<section class="card hidden" data-panel="mirror">
+<h2>测速换源</h2>
+<p id="mirror-sum" class="muted"></p>
+<label>镜像</label>
+<select id="mirror-select">
+<option value="official">官方源 official</option>
+<option value="tuna">清华 TUNA</option>
+<option value="ustc">中科大 USTC</option>
+<option value="aliyun">阿里云</option>
+<option value="tencent">腾讯云</option>
+</select>
+<p class="ops"><button class="btn" id="mirror-test" type="button">测速</button>
+<button class="btn" data-action="mirror_set" type="button">预览并换源</button></p>
+</section>
+<section class="card hidden" data-panel="notify">
+<h2>告警推送</h2>
+<p id="notify-status" class="muted"></p>
+<label>Webhook HTTPS 地址</label>
+<input id="notify-webhook" type="url" placeholder="https://example.com/hook">
+<label>企业微信机器人 URL</label>
+<input id="notify-wecom" type="url" placeholder="https://qyapi.weixin.qq.com/...">
+<label>Telegram Bot Token</label>
+<input id="notify-tg-token" type="password" placeholder="已配置则留空不改">
+<label>Telegram Chat ID</label>
+<input id="notify-tg-chat" type="text">
+<p class="ops"><button class="btn" data-action="notify_save" type="button">保存配置</button>
+<button class="btn ghost" data-action="notify_test" type="button">发送测试消息</button></p>
 </section>
 <section class="card hidden" data-panel="startup">
 <h2>开机自启</h2>
@@ -3845,7 +5466,13 @@ def _web_render_home(doc, mon, ports, session=None):
 <section class="card hidden" data-panel="fleet">
 <h2>多机巡检</h2>
 <div id="fleet-hosts"></div>
-<p class="ops"><button class="btn" id="fleet-refresh" type="button">预览并刷新巡检</button></p>
+<label>别名</label><input id="fleet-name" type="text">
+<label>主机</label><input id="fleet-host" type="text">
+<label>端口</label><input id="fleet-port" type="text" value="22">
+<label>用户</label><input id="fleet-user" type="text">
+<label>密钥路径</label><input id="fleet-identity" type="text">
+<p class="ops"><button class="btn" data-action="fleet_add" type="button">预览并新增主机</button>
+<button class="btn" id="fleet-refresh" type="button">立即巡检</button></p>
 </section>
 <section class="card hidden" data-panel="logins">
 <h2>登录与暴破</h2>
@@ -4040,6 +5667,15 @@ class _TuxmendWebHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, logins_report())
             elif path == "/api/audit-log":
                 self._send_json(200, {"items": read_audit_log()})
+            elif path == "/api/notify":
+                self._send_json(200, {"config": notify_redact(notify_load())})
+            elif path == "/api/settings":
+                self._send_json(200, settings_report())
+            elif path == "/api/mirror":
+                do_test = (query.get("test") or ["0"])[0] in ("1", "true", "yes")
+                self._send_json(200, mirror_test() if do_test else
+                                {"family": detect_mirror_family(),
+                                 "mirrors": list(MIRROR_NAMES)})
             else:
                 self._send_json(404, {"error": "not_found", "routes": list(_WEB_ROUTES)})
         except Exception:  # noqa: BLE001
@@ -4092,15 +5728,15 @@ class _TuxmendWebHandler(http.server.BaseHTTPRequestHandler):
                                           "detail": "确认票无效或已过期，请重新预览"})
                     return
                 action = ticket["action"]
-                if action != "fleet_check" and os.geteuid() != 0:
+                if action not in _WEB_USER_ACTIONS and os.geteuid() != 0:
                     append_audit_log(action, "apply", False, "非 root，拒绝执行")
                     self._send_json(403, {"error": "need_root",
                                           "detail": "写操作需要 root：请用 sudo tuxmend web 重新打开面板"})
                     return
                 result = _web_apply_action(action, ticket.get("params") or {})
                 ok = not result.get("error") and result.get("applied", True) is not False
-                if action == "fleet_check":
-                    ok = True
+                if action in ("fleet_check", "notify_test"):
+                    ok = not result.get("error")
                 append_audit_log(action, "apply", ok,
                                  result.get("error") or result.get("hint") or "已执行")
                 self.server.tuxmend_doctor_cache = {"expires": 0.0, "data": None}
@@ -4204,6 +5840,9 @@ def do_web(host, port, token=None, readonly=False, show_token=False):
 # uninstall 完整卸载：服务、sysctl、二进制、配置、状态、日志，并明说哪些不动。
 STATE_DIR = Path("/var/lib/tuxmend")
 SYSCTL_FILE = Path("/etc/sysctl.d/99-tuxmend.conf")
+JOURNALD_FILE = Path("/etc/systemd/journald.conf.d/99-tuxmend.conf")
+SWAP_FILE = Path("/swapfile")
+SWAP_MARKER = "# tuxmend-swap"
 UNIT_DIR = Path("/etc/systemd/system")
 UNIT_NAMES = ("tuxmend-web.service", "tuxmend-doctor.service",
               "tuxmend-doctor.timer")
@@ -4214,7 +5853,11 @@ OPTIMIZE_SYSCTL = {
     "net.core.somaxconn": "1024",
     "net.ipv4.tcp_congestion_control": "bbr",
     "net.core.default_qdisc": "fq",
+    "fs.file-max": "1048576",
+    "net.ipv4.tcp_fastopen": "3",
 }
+OPTIMIZE_IDS = ("swappiness", "somaxconn", "bbr", "fstrim",
+                "journald", "filemax", "swap")
 
 
 def _systemd_running():
@@ -4228,14 +5871,44 @@ def _read_sysctl(key):
         return None
 
 
-def _state_load(state_dir=None):
-    """状态文件不存在返回 {}；存在但损坏/读不了抛 ValueError（不能当空状态覆盖原记录）。"""
-    p = Path(state_dir or STATE_DIR) / "state.json"
-    if not p.exists():
-        return {}
+def _user_state_dir():
+    return Path.home() / ".config" / "tuxmend"
+
+
+def _state_dir_for_read(state_dir=None):
+    """读状态：显式目录优先；普通用户读不了 root 的 /var/lib/tuxmend 时回退到用户目录。"""
+    if state_dir:
+        return Path(state_dir)
+    if os.geteuid() == 0:
+        return STATE_DIR
+    sys_dir = STATE_DIR
     try:
-        data = json.loads(p.read_text())
-    except (OSError, ValueError) as e:
+        if sys_dir.is_dir() and os.access(sys_dir, os.R_OK | os.X_OK):
+            state = sys_dir / "state.json"
+            if not state.exists() or os.access(state, os.R_OK):
+                return sys_dir
+    except OSError:
+        pass
+    return _user_state_dir()
+
+
+def _state_load(state_dir=None):
+    """状态文件不存在或无权读取时返回 {}；存在但损坏抛 ValueError（不能当空状态覆盖原记录）。"""
+    d = _state_dir_for_read(state_dir)
+    p = d / "state.json"
+    try:
+        if not p.exists():
+            return {}
+        raw = p.read_text()
+    except PermissionError:
+        return {}
+    except OSError as e:
+        if getattr(e, "errno", None) in (1, 13):
+            return {}
+        raise ValueError(f"状态文件 {p} 损坏或读不了：{e}；拒绝继续，防覆盖恢复记录") from e
+    try:
+        data = json.loads(raw)
+    except ValueError as e:
         raise ValueError(f"状态文件 {p} 损坏或读不了：{e}；拒绝继续，防覆盖恢复记录") from e
     if not isinstance(data, dict):
         raise ValueError(f"状态文件 {p} 内容异常；拒绝继续")
@@ -4253,64 +5926,230 @@ def _state_save(state, state_dir=None):
                   mode=0o600)
 
 
-def optimize_report():
+def _root_fs_type(path="/"):
+    try:
+        for line in Path("/proc/mounts").read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[1] == path:
+                return parts[2]
+    except OSError:
+        pass
+    return None
+
+
+def _virt_kind():
+    """检测容器/虚拟化类型。OpenVZ/LXC 等通常不能建常规 swapfile。"""
+    if Path("/proc/vz").exists() and not Path("/proc/bc").exists():
+        return "openvz"
+    if Path("/.dockerenv").exists():
+        return "docker"
+    try:
+        cgroup = Path("/proc/1/cgroup").read_text(errors="ignore").lower()
+    except OSError:
+        cgroup = ""
+    if "lxc" in cgroup:
+        return "lxc"
+    if "docker" in cgroup or "containerd" in cgroup:
+        return "docker"
+    if which("systemd-detect-virt"):
+        code, out, _ = run(["systemd-detect-virt"], timeout=5)
+        kind = (out or "").strip().lower()
+        if kind and kind != "none":
+            return kind
+    return None
+
+
+def _swap_blockers():
+    blockers = []
+    virt = _virt_kind()
+    if virt in ("openvz", "lxc", "lxc-libvirt", "docker", "podman",
+                "systemd-nspawn", "container-other", "wsl"):
+        blockers.append(f"当前是 {virt} 容器/虚拟化环境，通常不能创建常规 swapfile，已拒绝")
+    fstype = (_root_fs_type("/") or "").lower()
+    if fstype in ("btrfs", "zfs", "overlay", "overlayfs", "tmpfs"):
+        blockers.append(f"根文件系统是 {fstype}，不支持常规 swapfile，已拒绝")
+    return blockers
+
+
+def _swap_present():
+    try:
+        text = Path("/proc/swaps").read_text()
+    except OSError:
+        return False
+    lines = [l for l in text.splitlines()[1:] if l.strip()]
+    return bool(lines)
+
+
+def _tuxmend_swap_info(swap_path=None, fstab=None, state_dir=None):
+    path = Path(swap_path or SWAP_FILE)
+    fstab_path = Path(fstab or "/etc/fstab")
+    marked = False
+    try:
+        if fstab_path.is_file() and not fstab_path.is_symlink():
+            marked = SWAP_MARKER in fstab_path.read_text(errors="ignore")
+    except OSError:
+        marked = False
+    try:
+        state = _state_load(state_dir)
+    except (ValueError, OSError):
+        state = {}
+    recorded = (state.get("swapfile") or {}) if isinstance(state.get("swapfile"), dict) else {}
+    ours = bool(marked and recorded.get("created_by_tuxmend")
+                and str(recorded.get("path") or path) == str(path))
+    return {"path": str(path), "marked": marked, "ours": ours,
+            "exists": path.exists()}
+
+
+def optimize_report(journald_file=None, swap_path=None, fstab=None, state_dir=None):
     """只读优化体检：每项给现状/建议/风险，apply 只执行标了 action 的可逆项。"""
     items = []
 
-    def add(name, current, recommended, status, detail, action=None):
-        items.append({"name": name, "current": current,
+    def add(name, current, recommended, status, detail, action=None, item_id=None,
+            plain=None):
+        items.append({"name": name, "id": item_id, "current": current,
                       "recommended": recommended, "status": status,
-                      "detail": detail, "action": action})
+                      "detail": detail, "action": action,
+                      "plain": plain or detail})
 
     swap = _read_sysctl("vm.swappiness")
     if swap is None:
-        add("vm.swappiness", None, "10", "info", "读不到，跳过")
+        add("vm.swappiness", None, "10", "info", "读不到，跳过", item_id="swappiness")
     elif swap.isdigit() and int(swap) <= 10:
-        add("vm.swappiness", swap, "≤10", "ok", "已较低，内存够时少用 swap")
+        add("vm.swappiness", swap, "≤10", "ok", "已较低，内存够时少用 swap",
+            item_id="swappiness",
+            plain="让系统少把内存数据换到硬盘。内存够用时机器更跟手。")
     else:
         add("vm.swappiness", swap, "10", "suggest",
             "VPS/服务器建议调低，减少 swap 抖动（桌面机可不改）",
-            "sysctl:vm.swappiness")
+            "sysctl:vm.swappiness", item_id="swappiness",
+            plain="内存紧张时少用硬盘当内存，减少卡顿。适合 VPS/服务器。")
 
     somax = _read_sysctl("net.core.somaxconn")
     if somax is None:
-        add("net.core.somaxconn", None, "1024", "info", "读不到，跳过")
+        add("net.core.somaxconn", None, "1024", "info", "读不到，跳过",
+            item_id="somaxconn")
     elif somax.isdigit() and int(somax) >= 1024:
-        add("net.core.somaxconn", somax, "1024", "ok", "连接队列够用")
+        add("net.core.somaxconn", somax, "已达标，保持原值不变", "ok",
+            "连接队列已达标，保持原值不变",
+            item_id="somaxconn")
     else:
         add("net.core.somaxconn", somax, "1024", "suggest",
             "突发连接多时小队列会丢连接，调到 1024",
-            "sysctl:net.core.somaxconn")
+            "sysctl:net.core.somaxconn", item_id="somaxconn",
+            plain="网站突然很多人访问时，少丢连接。适合有网站或接口的机器。")
 
     cc = _read_sysctl("net.ipv4.tcp_congestion_control")
     avail = (_read_sysctl("net.ipv4.tcp_available_congestion_control") or "").split()
     qdisc = _read_sysctl("net.core.default_qdisc")
     if cc == "bbr":
-        add("TCP 拥塞控制", cc, "bbr", "ok", f"已是 BBR（qdisc={qdisc}）")
+        add("TCP 拥塞控制", cc, "bbr", "ok", f"已是 BBR（qdisc={qdisc}）",
+            item_id="bbr")
     elif "bbr" in avail:
         add("TCP 拥塞控制", cc, "bbr", "suggest",
             "内核支持 BBR，弱网/跨洋链路吞吐更好；同时 qdisc 设 fq",
-            "sysctl:net.ipv4.tcp_congestion_control")
+            "sysctl:net.ipv4.tcp_congestion_control", item_id="bbr",
+            plain="弱网或跨洋访问时下载更稳更快。内核支持才会改。")
     else:
         add("TCP 拥塞控制", cc, "bbr", "info",
-            "内核未加载 tcp_bbr 模块，不自动加载；想用先 modprobe tcp_bbr 再跑 optimize")
+            "内核未加载 tcp_bbr 模块，不自动加载；想用先 modprobe tcp_bbr 再跑 optimize",
+            item_id="bbr")
 
     if not _systemd_running():
         add("fstrim.timer（SSD 定期 TRIM）", None, "enabled", "info",
-            "非 systemd 环境，跳过")
+            "非 systemd 环境，跳过", item_id="fstrim")
     else:
         code, out, _ = run(["systemctl", "is-enabled", "fstrim.timer"])
         state = out or "unknown"
         if state == "enabled":
             add("fstrim.timer（SSD 定期 TRIM）", state, "enabled", "ok",
-                "已开启，SSD 定期回收")
+                "已开启，SSD 定期回收", item_id="fstrim")
         elif run(["systemctl", "cat", "fstrim.timer"])[0] == 0:
             add("fstrim.timer（SSD 定期 TRIM）", state, "enabled", "suggest",
                 "有 fstrim 但没开定时器，SSD 建议开启（机械盘无害）",
-                "fstrim")
+                "fstrim", item_id="fstrim",
+                plain="SSD 定期回收空闲块，长期用更不容易变慢。")
         else:
             add("fstrim.timer（SSD 定期 TRIM）", state, "enabled", "info",
-                "系统无 fstrim.timer，跳过")
+                "系统无 fstrim.timer，跳过", item_id="fstrim")
+
+    jpath = Path(journald_file or JOURNALD_FILE)
+    journal_cur = None
+    if jpath.exists() and not jpath.is_symlink():
+        try:
+            journal_cur = jpath.read_text(errors="ignore")
+        except OSError:
+            journal_cur = None
+    if not _systemd_running():
+        add("journald 日志上限", None, "SystemMaxUse=200M", "info",
+            "非 systemd 环境，跳过", item_id="journald")
+    elif journal_cur and "SystemMaxUse=200M" in journal_cur and MANAGED_MARKER in journal_cur:
+        add("journald 日志上限", "200M", "200M", "ok",
+            "已限制 journald 体积，防止小盘被日志撑满", item_id="journald")
+    else:
+        add("journald 日志上限", journal_cur and "已有配置" or "未限制",
+            "SystemMaxUse=200M", "suggest",
+            "写入 journald drop-in，把系统日志上限设为 200M，可还原删除",
+            "journald", item_id="journald",
+            plain="防止系统日志把小硬盘写满。适合磁盘不大的 VPS。")
+
+    filemax = _read_sysctl("fs.file-max")
+    fastopen = _read_sysctl("net.ipv4.tcp_fastopen")
+    filemax_ok = bool(filemax and filemax.isdigit() and int(filemax) >= 1048576)
+    fastopen_ok = bool(fastopen and fastopen.isdigit() and int(fastopen) >= 3)
+    if filemax is None and fastopen is None:
+        add("文件描述符与网络", None, "file-max=1048576 tcp_fastopen=3", "info",
+            "读不到，跳过", item_id="filemax")
+    elif filemax_ok and fastopen_ok:
+        add("文件描述符与网络", f"file-max={filemax} fastopen={fastopen}",
+            "已达标，保持原值不变", "ok",
+            "fs.file-max 已达标，保持原值不变；TCP Fast Open 已够用",
+            item_id="filemax")
+    else:
+        current_bits = []
+        target_bits = []
+        if filemax_ok:
+            current_bits.append(f"file-max={filemax}（已达标，保持原值不变）")
+        elif filemax is not None:
+            current_bits.append(f"file-max={filemax}")
+            target_bits.append("file-max=1048576")
+        if fastopen_ok:
+            current_bits.append(f"fastopen={fastopen}（已达标，保持原值不变）")
+        elif fastopen is not None:
+            current_bits.append(f"fastopen={fastopen}")
+            target_bits.append("tcp_fastopen=3")
+        add("文件描述符与网络",
+            " ".join(current_bits) or f"file-max={filemax} fastopen={fastopen}",
+            " ".join(target_bits) or "仅调整未达标项",
+            "suggest",
+            "只改尚未达标的项；已达标的 fs.file-max 保持原值不变",
+            "sysctl:fs.file-max", item_id="filemax",
+            plain="网站或数据库同时连接多时更不容易报“打开文件过多”。可还原。")
+
+    mem = mem_info()
+    total = mem.get("total") or 0
+    swapinfo = _tuxmend_swap_info(swap_path, fstab, state_dir)
+    blockers = _swap_blockers()
+    small = total and total <= 2 * 1024 ** 3
+    if swapinfo["ours"]:
+        add("小内存 Swap 保护", swapinfo["path"], "可移除 tuxmend swap", "ok",
+            "已有 tuxmend 创建的 swapfile", item_id="swap",
+            plain="小内存机器已经加了应急 swap。卸载或还原时只删这份。")
+    elif _swap_present():
+        add("小内存 Swap 保护", "已有 Swap", "保持现状", "ok",
+            "系统已有 Swap，不重复创建", item_id="swap")
+    elif blockers:
+        add("小内存 Swap 保护", "无 Swap", "不创建", "info",
+            "；".join(blockers), item_id="swap",
+            plain="这台机器的环境不适合建 swapfile，tuxmend 不会硬建。")
+    elif small:
+        size = "1G" if total <= 1 * 1024 ** 3 else "2G"
+        add("小内存 Swap 保护", "无 Swap", size, "suggest",
+            f"内存 {human(total)} 且没有 Swap，建议创建 {size} swapfile（0600）",
+            "swap", item_id="swap",
+            plain="内存很小又没有应急空间时，避免程序突然被系统杀掉。")
+    else:
+        add("小内存 Swap 保护", human(total) if total else "未知", "无需", "info",
+            "内存大于 2G 或读不到内存，不主动建 Swap", item_id="swap")
 
     add("日志/缓存占用", None, None, "info",
         "不在 optimize 里删东西；看占用跑 disk，清缓存跑 clean（dry-run 先看）")
@@ -4321,11 +6160,37 @@ def optimize_report():
             "suggestions": [i for i in items if i["status"] == "suggest"]}
 
 
-def do_optimize(apply=False, sysctl_file=None, state_dir=None):
-    report = optimize_report()
+def _parse_optimize_only(only):
+    if only is None or only == "":
+        return None
+    if isinstance(only, (list, tuple, set)):
+        items = [str(x).strip() for x in only if str(x).strip()]
+    else:
+        items = [x.strip() for x in str(only).split(",") if x.strip()]
+    bad = [x for x in items if x not in OPTIMIZE_IDS]
+    if bad:
+        raise ValueError(f"未知优化项 {bad}，可选：{', '.join(OPTIMIZE_IDS)}")
+    return items
+
+
+def do_optimize(apply=False, sysctl_file=None, state_dir=None, only=None,
+                journald_file=None, swap_path=None, fstab=None, swap_size=None):
+    try:
+        only_ids = _parse_optimize_only(only)
+    except ValueError as e:
+        return {"report": optimize_report(journald_file, swap_path, fstab, state_dir),
+                "applied": False, "results": [], "error": str(e),
+                "sysctl_file": str(sysctl_file or SYSCTL_FILE)}
+    report = optimize_report(journald_file, swap_path, fstab, state_dir)
     result = {"report": report, "applied": False, "results": [],
-              "error": None, "sysctl_file": str(sysctl_file or SYSCTL_FILE)}
+              "error": None, "sysctl_file": str(sysctl_file or SYSCTL_FILE),
+              "only": only_ids}
     todo = report["suggestions"]
+    if only_ids is not None:
+        todo = [i for i in todo if i.get("id") in only_ids]
+        report = dict(report)
+        report["suggestions"] = todo
+        result["report"] = report
     if not apply:
         return result
     if os.geteuid() != 0:
@@ -4348,7 +6213,15 @@ def do_optimize(apply=False, sysctl_file=None, state_dir=None):
         action = item["action"] or ""
         if action.startswith("sysctl:"):
             key = action.split(":", 1)[1]
-            sysctl_todo[key] = OPTIMIZE_SYSCTL[key]
+            if key == "fs.file-max":
+                cur_fm = _read_sysctl("fs.file-max")
+                if not (cur_fm and cur_fm.isdigit() and int(cur_fm) >= 1048576):
+                    sysctl_todo["fs.file-max"] = OPTIMIZE_SYSCTL["fs.file-max"]
+                fo = _read_sysctl("net.ipv4.tcp_fastopen")
+                if not (fo and fo.isdigit() and int(fo) >= 3):
+                    sysctl_todo["net.ipv4.tcp_fastopen"] = OPTIMIZE_SYSCTL["net.ipv4.tcp_fastopen"]
+            else:
+                sysctl_todo[key] = OPTIMIZE_SYSCTL[key]
             if key == "net.ipv4.tcp_congestion_control":
                 sysctl_todo["net.core.default_qdisc"] = "fq"
     if sysctl_todo:
@@ -4452,6 +6325,82 @@ def do_optimize(apply=False, sysctl_file=None, state_dir=None):
                     pass
                 result["error"] = "fstrim.timer 启用失败（sysctl 项已生效，可单独重试）"
 
+    for item in todo:
+        if item.get("action") == "journald":
+            jpath = Path(journald_file or JOURNALD_FILE)
+            if jpath.is_symlink():
+                result["error"] = f"{jpath} 是符号链接，拒绝写入"
+                return result
+            if jpath.exists() and MANAGED_MARKER not in jpath.read_text(errors="ignore"):
+                result["error"] = f"{jpath} 已存在且不是 tuxmend 管理的，拒绝覆盖"
+                return result
+            try:
+                jpath.parent.mkdir(parents=True, exist_ok=True)
+                if jpath.exists():
+                    backup_file(str(jpath))
+                _atomic_write(jpath, MANAGED_MARKER + "\n[Journal]\nSystemMaxUse=200M\n",
+                              mode=0o644)
+                state["journald_written_by_tuxmend"] = True
+                if _systemd_running():
+                    run(["systemctl", "restart", "systemd-journald"], timeout=30)
+                result["results"].append({"step": f"写 {jpath}", "code": 0,
+                                          "output": "SystemMaxUse=200M"})
+            except OSError as e:
+                result["error"] = f"写 journald 配置失败：{e}"
+                return result
+        if item.get("action") == "swap":
+            blockers = _swap_blockers()
+            if blockers:
+                result["error"] = "；".join(blockers)
+                return result
+            spath = Path(swap_path or SWAP_FILE)
+            fstab_path = Path(fstab or "/etc/fstab")
+            if spath.exists() or spath.is_symlink():
+                result["error"] = f"{spath} 已存在，拒绝覆盖（防误伤用户原有文件）"
+                return result
+            if fstab_path.is_symlink():
+                result["error"] = f"{fstab_path} 是符号链接，拒绝改 fstab"
+                return result
+            size = swap_size or item.get("recommended") or "1G"
+            if size not in ("1G", "2G"):
+                result["error"] = "swap 大小只接受 1G 或 2G"
+                return result
+            count = 1024 if size == "1G" else 2048
+            try:
+                code, out, err = run(
+                    ["dd", "if=/dev/zero", f"of={spath}", "bs=1M",
+                     f"count={count}", "status=none"], timeout=120)
+                if code != 0:
+                    result["error"] = f"创建 swapfile 失败：{(out or err)[-200:]}"
+                    return result
+                os.chmod(spath, 0o600)
+                code, out, err = run(["mkswap", str(spath)], timeout=30)
+                if code != 0:
+                    spath.unlink(missing_ok=True)
+                    result["error"] = f"mkswap 失败：{(out or err)[-200:]}"
+                    return result
+                code, out, err = run(["swapon", str(spath)], timeout=30)
+                if code != 0:
+                    spath.unlink(missing_ok=True)
+                    result["error"] = f"swapon 失败：{(out or err)[-200:]}"
+                    return result
+                if fstab_path.exists():
+                    backup_file(str(fstab_path))
+                    old = fstab_path.read_text(encoding="utf-8", errors="ignore")
+                else:
+                    old = ""
+                line = f"{spath} none swap sw 0 0 {SWAP_MARKER}\n"
+                if SWAP_MARKER not in old:
+                    _atomic_write(fstab_path, old + ("" if old.endswith("\n") or not old else "\n") + line,
+                                  mode=0o644)
+                state["swapfile"] = {"path": str(spath), "created_by_tuxmend": True,
+                                     "size": size}
+                result["results"].append({"step": f"创建 {spath}", "code": 0,
+                                          "output": f"{size} 0600 {SWAP_MARKER}"})
+            except OSError as e:
+                result["error"] = f"创建 swap 失败：{e}"
+                return result
+
     try:
         _state_save(state, state_dir)
     except OSError as e:
@@ -4466,13 +6415,16 @@ def print_optimize(r):
     for i in r["report"]["items"]:
         cur = f" 现={i['current']}" if i["current"] is not None else ""
         rec = f" 建议={i['recommended']}" if i["recommended"] else ""
-        print(f"[{mark.get(i['status'], '?')}] {i['name']}{cur}{rec}：{i['detail']}")
+        ident = f"{i['id']}: " if i.get("id") else ""
+        print(f"[{mark.get(i['status'], '?')}] {ident}{i['name']}{cur}{rec}：{i['detail']}")
+        if i.get("plain") and i.get("plain") != i.get("detail"):
+            print(f"    {i['plain']}")
     if r.get("error"):
         print(r["error"])
     elif not r["applied"]:
         n = len(r["report"]["suggestions"])
         print(f"dry-run，未执行。{n} 项可优化，确认后：sudo tuxmend optimize --apply"
-              "（改前记原值，uninstall 时还原）" if n else "没有可优化项。")
+              "（可加 --only swappiness,journald；改前记原值，--restore 还原）" if n else "没有可优化项。")
     for res in r["results"]:
         print(f"[{res['step']}] exit={res['code']} {res['output']}")
 
@@ -4677,8 +6629,10 @@ def print_service(r):
         st = r["status"]
         print(f"systemd：{'在跑' if st['systemd'] else '未运行'}；{st['note']}")
         for u in st["units"]:
-            print(f"{u['unit']}：{'已装' if u['installed'] else '未装'}"
-                  f" enabled={u['enabled']} active={u['active']}")
+            line = f"{u['unit']}：{'已装' if u['installed'] else '未装'}"
+            if st.get("systemd"):
+                line += f" enabled={u['enabled']} active={u['active']}"
+            print(line)
     for line in r.get("plan", []):
         print(f"计划：{line}")
     if r.get("error"):
@@ -4767,6 +6721,16 @@ def uninstall_plan(keep_config=False, home=None, binary=None, unit_dir=None,
                     "（并把运行时值还原为改前原值）",
                     "exists": sysctl_file.exists(), "needs_root": True,
                     "kind": "sysctl", "ours": sysctl_ours})
+    journald_file = Path(JOURNALD_FILE)
+    journald_ours = False
+    try:
+        journald_ours = (journald_file.exists() and not journald_file.is_symlink()
+                         and MANAGED_MARKER in journald_file.read_text(errors="ignore"))
+    except OSError:
+        pass
+    entries.append({"path": str(journald_file), "label": "optimize 的 journald 日志上限 drop-in",
+                    "exists": journald_file.exists(), "needs_root": True,
+                    "kind": "journald", "ours": journald_ours})
     entries.append({"path": str(state_dir), "label": "状态目录（原值记录、面板 token、审计日志等）",
                     "exists": state_dir.exists(), "needs_root": True,
                     "kind": "state"})
@@ -4848,6 +6812,16 @@ def do_uninstall(apply=False, keep_config=False, **paths):
             result["results"].append(
                 {"step": "停用 optimize 开的 fstrim.timer", "code": 1,
                  "output": "systemd 未运行，无法确认停用"})
+    swap_info = _tuxmend_swap_info(state_dir=paths.get("state_dir"))
+    if swap_info.get("ours"):
+        if is_root:
+            swap_done = _restore_tuxmend_swap(state, apply=True)
+            result["results"].extend(swap_done.get("results") or [])
+            if swap_done.get("error"):
+                result["error"] = "tuxmend swap 清理失败，已保留状态记录以便重试"
+                return result
+        else:
+            skipped.append("tuxmend swapfile 清理（需 sudo）")
     # 恢复失败就停在这里：保留状态/程序/持久化文件，修好后可幂等重试
     restore_failed = [r for r in result["results"]
                       if r["code"] != 0 and r["step"].startswith(("还原", "停用"))]
@@ -4857,13 +6831,13 @@ def do_uninstall(apply=False, keep_config=False, **paths):
                            + ("；".join(skipped)))
         return result
     # 3) 文件/目录（binary 最后删，免得删了自己还没干完活）
-    order = {"sysctl": 0, "state": 1, "file": 2, "config": 3, "binary": 4}
+    order = {"sysctl": 0, "journald": 0, "state": 1, "file": 2, "config": 3, "binary": 4}
     for e in sorted((x for x in plan["entries"] if x["kind"] != "unit"),
                     key=lambda x: order.get(x["kind"], 9)):
         p = Path(e["path"])
         if not e["exists"]:
             continue
-        if e["kind"] in ("binary", "sysctl") and not e.get("ours"):
+        if e["kind"] in ("binary", "sysctl", "journald") and not e.get("ours"):
             result["results"].append(
                 {"step": f"删 {p}", "code": 1,
                  "output": "不是 tuxmend 管理的文件，拒绝删除"})
@@ -4927,18 +6901,26 @@ def print_uninstall(r):
 def print_monitor(m):
     print(f"主机 {m['host']}  {m['os']}  内核 {m['kernel']}  {m['time']}")
     ld = m["load"]
-    print(f"负载 {ld['load1']}/{ld['load5']}/{ld['load15']}  CPU {ld['cpus']} 核")
+    def _fmt_load(v):
+        try:
+            return f"{float(v):.2f}"
+        except (TypeError, ValueError):
+            return "?"
+    print(f"负载 {_fmt_load(ld['load1'])}/{_fmt_load(ld['load5'])}/{_fmt_load(ld['load15'])}  CPU {ld['cpus']} 核")
     mem = m["memory"]
     if mem:
         print(f"内存 已用 {mem['used_percent']}%  可用 {human(mem['available'])}/{human(mem['total'])}")
     for d in m["disks"]:
         print(f"磁盘 {d['mount']}  已用 {d['used_percent']}%  剩余 {human(d['free'])}")
-    ports = ", ".join(f"{p['port']}/{p['proto']}" + (f"({p['process']})" if p["process"] else "")
-                      for p in m["listening"])
     if not which("ss"):
         print("监听端口 查不到（缺少 ss，安装 iproute2 后重试）")
+    elif not m["listening"]:
+        print("监听端口 无")
     else:
-        print(f"监听端口 {ports or '无'}")
+        print("监听端口：")
+        for p in m["listening"]:
+            proc = f"  {p['process']}" if p.get("process") else ""
+            print(f"  {p['port']}/{p['proto']}{proc}")
     if m.get("failed_services_note"):
         print(m["failed_services_note"])
     else:
@@ -4949,7 +6931,7 @@ def print_monitor(m):
 
 
 def print_audit(a):
-    print(f"安全评分 {a['score']}/100")
+    print(f"安全审计分 {a['score']}/100")
     mark = {"ok": "✓", "warn": "!", "info": "i"}
     for it in a["items"]:
         print(f"[{mark.get(it['status'], '?')}] {it['item']}：{it['detail']}")
@@ -4977,12 +6959,24 @@ def main(argv=None):
                             ("sg", "云安全组开端口引导"),
                             ("fleet", "多机巡检（SSH密钥）"),
                             ("optimize", "系统优化（只动可逆项，默认只出计划）"),
+                            ("mirror", "测速换源（默认只出计划）"),
+                            ("tz", "查看/设置时区与 NTP"),
+                            ("hostname", "查看/修改主机名"),
                             ("service", "systemd 服务（可选：面板常驻+每日体检）"),
                             ("uninstall", "完整卸载（默认只出计划）")):
         p = sub.add_parser(name, help=help_text, allow_abbrev=False)
         p.add_argument("--json", action="store_true", help="JSON 输出")
-        if name in ("init", "clean", "update", "dns", "optimize", "service", "uninstall", "startup"):
+        if name in ("init", "clean", "update", "dns", "optimize", "service",
+                    "uninstall", "startup", "mirror", "tz", "hostname"):
             p.add_argument("--apply", action="store_true", help="真正执行（默认 dry-run）")
+        if name == "clean":
+            p.add_argument("--docker", action="store_true",
+                           help="同时清理 Docker 构建缓存和悬空镜像")
+        if name == "update":
+            p.add_argument("--all", action="store_true",
+                           help="全部系统更新（默认只装安全补丁）")
+            p.add_argument("--auto", choices=("on", "off"), default=None,
+                           help="开启或关闭定期自动安全补丁")
         if name in ("doctor", "check"):
             p.add_argument("--notify", action="store_true", help="发现红灯时按 notify 配置推送摘要")
         if name == "dns":
@@ -5007,6 +7001,22 @@ def main(argv=None):
             p.add_argument("--config", default=None)
         if name == "optimize":
             p.add_argument("--restore", action="store_true", help="还原 optimize 记录的原值")
+            p.add_argument("--only", default=None,
+                           help="只处理这些项，逗号分隔：swappiness,somaxconn,bbr,fstrim,journald,filemax,swap")
+            p.add_argument("--list", action="store_true", help="列出可优化项")
+            p.add_argument("--swap-size", choices=("1G", "2G"), default=None)
+        if name == "mirror":
+            p.add_argument("action", nargs="?", default="test",
+                           choices=("test", "set", "status"))
+            p.add_argument("mirror_name", nargs="?", default=None)
+        if name == "tz":
+            p.add_argument("action", nargs="?", default="status",
+                           choices=("status", "set", "ntp"))
+            p.add_argument("value", nargs="?", default=None)
+        if name == "hostname":
+            p.add_argument("action", nargs="?", default="status",
+                           choices=("status", "set"))
+            p.add_argument("value", nargs="?", default=None)
         if name == "ports":
             p.add_argument("--scan", default=None, help="要扫描的主机（仅限自己机器）")
             p.add_argument("--ports", default=None, help="如 22,80,443,8000-8010")
@@ -5055,7 +7065,7 @@ def main(argv=None):
             if sent and sent.get("error") and not args.json:
                 print("通知：" + sent["error"])
     elif args.cmd == "clean":
-        r = do_clean(apply=args.apply)
+        r = do_clean(apply=args.apply, docker=getattr(args, "docker", False))
         if args.json:
             print(json.dumps(r, ensure_ascii=False, indent=2))
         else:
@@ -5064,6 +7074,12 @@ def main(argv=None):
             print(f"预计可回收约 {human(r['reclaimable_estimate'])}")
             print("将执行：" + "；".join(r["actions"]))
             print(r["note"])
+            docker = r.get("docker") or {}
+            if docker.get("available"):
+                print(f"Docker 悬空镜像 {docker.get('dangling_count') or 0} 个；"
+                      "构建缓存可用 --docker 单独确认后清理")
+            elif docker.get("note"):
+                print("Docker：" + docker["note"])
             if r.get("error"):
                 print(r["error"])
             elif not r["applied"]:
@@ -5073,7 +7089,20 @@ def main(argv=None):
         if args.apply and (r.get("error") or not r.get("applied")):
             return 1
     elif args.cmd == "update":
-        r = do_update(apply=args.apply)
+        if getattr(args, "auto", None):
+            r = do_auto_update(args.auto == "on", apply=args.apply)
+            if args.json:
+                print(json.dumps(r, ensure_ascii=False, indent=2))
+            else:
+                print((r.get("status") or {}).get("detail") or "")
+                for line in r.get("plan") or []:
+                    print(f"计划：{line}")
+                if r.get("error"):
+                    print(r["error"])
+                elif r.get("hint"):
+                    print(r["hint"])
+            return 1 if r.get("error") or r.get("refused") else 0
+        r = do_update(apply=args.apply, upgrade_all=getattr(args, "all", False))
         if args.json:
             print(json.dumps(r, ensure_ascii=False, indent=2))
         else:
@@ -5199,8 +7228,63 @@ def main(argv=None):
                 else: print_fleet(r)
                 return 0 if r.get("failed",0)==0 else 1
         except ValueError as e: print(e); return 2
+    elif args.cmd == "mirror":
+        if args.action in (None, "test", "status"):
+            r = mirror_test()
+            if args.json:
+                print(json.dumps(r, ensure_ascii=False, indent=2))
+            else:
+                print_mirror(r)
+            return 1 if r.get("error") and not r.get("recommended") else 0
+        if not args.mirror_name:
+            print("mirror set 需要镜像名：official/tuna/ustc/aliyun/tencent")
+            return 2
+        r = do_mirror_set(args.mirror_name, apply=args.apply)
+        if args.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+        else:
+            print_mirror(r)
+        return 1 if (r.get("refused") or r.get("error") or (args.apply and not r.get("applied"))) else 0
+    elif args.cmd == "tz":
+        if args.action == "set":
+            if not args.value:
+                print("tz set 需要时区名，如 Asia/Shanghai")
+                return 2
+            r = do_timezone(args.value, apply=args.apply)
+        elif args.action == "ntp":
+            enable = str(args.value or "on").lower() not in ("off", "false", "0")
+            r = do_ntp(enable, apply=args.apply)
+        else:
+            r = {"current": settings_report()}
+        if args.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+        else:
+            print_settings(r)
+        return 1 if r.get("error") or r.get("refused") else 0
+    elif args.cmd == "hostname":
+        if args.action == "set":
+            if not args.value:
+                print("hostname set 需要新主机名")
+                return 2
+            r = do_hostname(args.value, apply=args.apply)
+        else:
+            r = {"current": settings_report()}
+        if args.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+        else:
+            print_settings(r, kind="hostname")
+        return 1 if r.get("error") or r.get("refused") else 0
     elif args.cmd == "optimize":
-        r = do_optimize_restore(apply=args.apply) if args.restore else do_optimize(apply=args.apply)
+        if getattr(args, "list", False):
+            r = do_optimize(apply=False)
+            if args.json:
+                print(json.dumps(r, ensure_ascii=False, indent=2))
+            else:
+                print_optimize(r)
+            return 0
+        r = (do_optimize_restore(apply=args.apply) if args.restore
+             else do_optimize(apply=args.apply, only=getattr(args, "only", None),
+                              swap_size=getattr(args, "swap_size", None)))
         if args.json:
             print(json.dumps(r, ensure_ascii=False, indent=2))
         elif args.restore:
