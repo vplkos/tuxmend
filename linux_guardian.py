@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tuxmend（Linux 安全管家）：初始化 / 清理 / 监控 / 更新 / DNS / 磁盘 / 体检 / 登录检测 / 开机自启 / 告警推送 / 网页面板 / 多机 / 端口 / 安全组 / 优化 / 换源 / 时区主机名 / systemd 服务 / 完整卸载。
+"""tuxmend（Linux 安全管家）：初始化 / 清理 / 监控 / 更新 / DNS / 磁盘 / 体检 / 登录检测 / 开机自启 / 告警推送 / 网页面板 / 多机 / 端口 / 安全组 / 优化 / 换源 / 时区主机名 / systemd 服务 / SSH 加固 / 常见安全防护 / 完整卸载。
 
 声明：不是杀毒软件，不保证绝对安全；默认 dry-run，改前备份；
 端口扫描仅限自有机器；云安全组责任在用户；数据只在本机。
@@ -10,16 +10,21 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import glob
+import grp
+import hashlib
 import ipaddress
 import json
 import os
 import platform
+import pwd
 import re
 import secrets
 import shlex
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -30,7 +35,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.6.1"
+VERSION = "0.7.0"
 
 
 def run(cmd, timeout=15):
@@ -75,8 +80,27 @@ def _atomic_write(path, text, mode=0o644):
     os.replace(tmp, p)
 
 
+def which_path(name):
+    """解析可执行文件：先 PATH，再补查 /usr/sbin 与 /sbin。"""
+    found = shutil.which(name)
+    if found:
+        return found
+    for prefix in ("/usr/sbin", "/sbin", "/usr/bin", "/bin"):
+        candidate = Path(prefix) / name
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
 def which(name):
-    return shutil.which(name) is not None
+    return which_path(name) is not None
+
+
+def _sysctl_bin():
+    return which_path("sysctl")
 
 
 def human(n):
@@ -350,7 +374,8 @@ def _sshd_config_lines(config_path, seen=None):
 
 def _sshd_effective_settings(config_path="/etc/ssh/sshd_config"):
     """优先 sshd -T（生效配置）；失败则解析 sshd_config 及 Include。先出现的值生效。"""
-    if which("sshd"):
+    live = str(config_path) == "/etc/ssh/sshd_config"
+    if live and which("sshd"):
         code, out, _ = run(["sshd", "-T"], timeout=10)
         if code == 0 and out:
             active = {}
@@ -401,8 +426,1595 @@ def check_sshd(config_path="/etc/ssh/sshd_config"):
     else:
         findings.append({"item": "SSH 密码登录", "status": "info",
                          "detail": "未显式设置（默认开启），建议改密钥登录"})
+    port = _ssh_config_port(active, config_path)
+    if port == 22:
+        findings.append({"item": "SSH 端口", "status": "info",
+                         "detail": "仍是默认端口 22，公网机器可改到 1024 以上端口降低扫描噪音"})
+    elif port:
+        findings.append({"item": "SSH 端口", "status": "ok",
+                         "detail": f"当前端口 {port}"})
+    empty = (active.get("permitemptypasswords") or "no").lower()
+    if empty == "yes":
+        findings.append({"item": "SSH 空密码", "status": "warn",
+                         "detail": "PermitEmptyPasswords yes，必须立刻关掉"})
+    else:
+        findings.append({"item": "SSH 空密码", "status": "ok",
+                         "detail": f"PermitEmptyPasswords={empty or 'no'}"})
+    tries_raw = active.get("maxauthtries") or "6"
+    try:
+        tries = int(str(tries_raw).split()[0])
+    except (TypeError, ValueError):
+        tries = 6
+    if tries > 5:
+        findings.append({"item": "SSH 重试次数", "status": "warn",
+                         "detail": f"MaxAuthTries={tries}，建议降到 3～5"})
+    else:
+        findings.append({"item": "SSH 重试次数", "status": "ok",
+                         "detail": f"MaxAuthTries={tries}"})
+    x11 = (active.get("x11forwarding") or "no").lower()
+    if x11 == "yes":
+        findings.append({"item": "SSH X11 转发", "status": "warn",
+                         "detail": "X11Forwarding yes，服务器建议关闭"})
+    else:
+        findings.append({"item": "SSH X11 转发", "status": "ok",
+                         "detail": f"X11Forwarding={x11 or 'no'}"})
+    pubkey = (active.get("pubkeyauthentication") or "yes").lower()
+    if pubkey == "no":
+        findings.append({"item": "SSH 公钥登录", "status": "warn",
+                         "detail": "PubkeyAuthentication no，密钥登录被关掉了"})
+    else:
+        findings.append({"item": "SSH 公钥登录", "status": "ok",
+                         "detail": f"PubkeyAuthentication={pubkey or 'yes'}"})
     return findings
 
+
+def _ssh_config_port(active, config_path="/etc/ssh/sshd_config"):
+    raw = (active or {}).get("port")
+    if raw:
+        try:
+            return int(str(raw).split()[0])
+        except (TypeError, ValueError):
+            pass
+    try:
+        for line in _sshd_config_lines(config_path):
+            m = re.match(r"port\s+(\d+)", line, re.I)
+            if m:
+                return int(m.group(1))
+    except OSError:
+        pass
+    return 22
+
+# ================= SSH 加固 / 常见安全防护 / 路由转发 =================
+SSH_BACKUP_DIR = Path("/var/lib/tuxmend/ssh-backups")
+SSH_KEY_BACKUP_DIR = Path("/var/lib/tuxmend/ssh-key-backups")
+SSH_CONFIG_PATH = Path("/etc/ssh/sshd_config")
+SSH_SOCKET_DROPIN = Path("/etc/systemd/system/ssh.socket.d/99-tuxmend-port.conf")
+SECURITY_SYSCTL_FILE = Path("/etc/sysctl.d/99-tuxmend-security.conf")
+FAIL2BAN_JAIL_FILE = Path("/etc/fail2ban/jail.d/tuxmend-sshd.local")
+FORWARD_SYSCTL_FILE = Path("/etc/sysctl.d/99-tuxmend-forward.conf")
+BBR_MODULES_FILE = Path("/etc/modules-load.d/tuxmend-bbr.conf")
+NOFILE_LIMITS_FILE = Path("/etc/security/limits.d/99-tuxmend-nofile.conf")
+NOFILE_SYSTEMD_FILE = Path("/etc/systemd/system.conf.d/99-tuxmend-nofile.conf")
+SECURITY_SYSCTL_STATE = Path("/var/lib/tuxmend/security-sysctl.json")
+FORWARD_SYSCTL_STATE = Path("/var/lib/tuxmend/forward-sysctl.json")
+_SSH_SKIP_LOGIN_NAMES = {"sync", "halt", "shutdown", "nova"}
+_SSH_MANAGED_BEGIN = "# BEGIN tuxmend ssh hardening"
+_SSH_MANAGED_END = "# END tuxmend ssh hardening"
+_SSH_KEY_TYPES = (
+    "ssh-ed25519", "ssh-rsa",
+    "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
+)
+_SSH_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,31}\$?$")
+_NOLOGIN_SHELLS = {
+    "/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false",
+    "/bin/nologin", "/usr/bin/nologin",
+}
+_SSH_CLOUD_REMINDER = (
+    "改完后请立刻另开一个新的 SSH 会话确认还能登录，旧会话先别断。"
+    "云主机还要到阿里云/腾讯云/AWS/GCP 等控制台放行新端口，"
+    "tuxmend 不会代改云安全组。"
+)
+SECURITY_NET_SYSCTL = {
+    "net.ipv4.tcp_syncookies": "1",
+    "net.ipv4.conf.all.rp_filter": "1",
+    "net.ipv4.conf.default.rp_filter": "1",
+    "net.ipv4.conf.all.accept_redirects": "0",
+    "net.ipv4.conf.all.send_redirects": "0",
+    "net.ipv4.conf.all.accept_source_route": "0",
+    "net.ipv4.icmp_echo_ignore_broadcasts": "1",
+}
+
+
+def _ssh_live(config_path=None):
+    path = Path(config_path or SSH_CONFIG_PATH)
+    try:
+        return path.resolve() == SSH_CONFIG_PATH.resolve()
+    except OSError:
+        return str(path) == str(SSH_CONFIG_PATH)
+
+
+def _ssh_backup_root(backup_dir=None):
+    return Path(backup_dir or SSH_BACKUP_DIR)
+
+
+def parse_openssh_pubkey(line):
+    """严格校验单行 OpenSSH 公钥，返回 type/blob/comment/fingerprint。"""
+    if not isinstance(line, str):
+        raise ValueError("公钥必须是字符串")
+    if any(ord(ch) < 32 for ch in line):
+        raise ValueError("公钥含换行或控制字符，已拒绝")
+    raw = line.strip()
+    if not raw or raw.startswith("#"):
+        raise ValueError("公钥是空的")
+    parts = raw.split()
+    if len(parts) < 2:
+        raise ValueError("公钥格式不对，需要：类型 + base64")
+    key_type, blob_b64 = parts[0], parts[1]
+    comment = " ".join(parts[2:]) if len(parts) > 2 else ""
+    if key_type not in _SSH_KEY_TYPES:
+        raise ValueError("不支持的公钥类型：" + key_type)
+    if not re.fullmatch(r"[A-Za-z0-9+/=]+", blob_b64):
+        raise ValueError("公钥 blob 不是合法 base64")
+    try:
+        blob = base64.b64decode(blob_b64, validate=True)
+    except Exception as e:  # noqa: BLE001
+        raise ValueError("公钥 blob 无法解码") from e
+    if len(blob) < 8:
+        raise ValueError("公钥 blob 太短")
+    nlen = struct.unpack(">I", blob[:4])[0]
+    if nlen <= 0 or 4 + nlen > len(blob):
+        raise ValueError("公钥 blob 结构无效")
+    try:
+        embedded = blob[4:4 + nlen].decode("ascii")
+    except UnicodeDecodeError as e:
+        raise ValueError("公钥 blob 类型字段无效") from e
+    if embedded != key_type:
+        raise ValueError("公钥类型与 blob 不一致")
+    fingerprint = "SHA256:" + base64.b64encode(
+        hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+    canon = key_type + " " + blob_b64 + ((" " + comment) if comment else "")
+    return {"type": key_type, "blob": blob_b64, "comment": comment,
+            "fingerprint": fingerprint, "line": canon}
+
+
+def _ssh_validate_user(user):
+    name = str(user or "").strip()
+    if not name or not _SSH_USER_RE.fullmatch(name) or "/" in name or ".." in name:
+        raise ValueError("用户名不合法")
+    return name
+
+
+def _ssh_target_user(user=None):
+    if user:
+        return _ssh_validate_user(user)
+    sudo_user = os.environ.get("SUDO_USER") or ""
+    if sudo_user and sudo_user != "root":
+        try:
+            return _ssh_validate_user(sudo_user)
+        except ValueError:
+            pass
+    return "root"
+
+
+def _ssh_user_home(user, home=None):
+    if home:
+        return Path(home)
+    try:
+        return Path(pwd.getpwnam(user).pw_dir)
+    except KeyError as e:
+        raise ValueError(f"找不到用户 {user}") from e
+
+
+def _ssh_login_users():
+    users = []
+    try:
+        entries = pwd.getpwall()
+    except Exception:  # noqa: BLE001
+        return users
+    for ent in entries:
+        shell = ent.pw_shell or ""
+        if shell in _NOLOGIN_SHELLS or shell.endswith("nologin") or shell.endswith("false"):
+            continue
+        if ent.pw_name in _SSH_SKIP_LOGIN_NAMES:
+            continue
+        if ent.pw_name != "root" and ent.pw_uid < 1000:
+            continue
+        users.append({"name": ent.pw_name, "uid": ent.pw_uid,
+                      "home": ent.pw_dir, "shell": shell})
+    users.sort(key=lambda x: (x["uid"] != 0, x["name"]))
+    return users
+
+
+def _unique_stamp():
+    return time.strftime("%Y%m%d-%H%M%S-%f")
+
+
+def _file_mode(path, default=0o644):
+    try:
+        p = Path(path)
+        if p.exists() and not p.is_symlink():
+            return stat.S_IMODE(p.stat().st_mode)
+    except OSError:
+        pass
+    return default
+
+
+def _ssh_read_auth_lines(path):
+    p = Path(path)
+    try:
+        if not p.exists() or p.is_symlink() or not p.is_file():
+            return []
+        return p.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return []
+
+
+def _ssh_parse_authorized_keys(path):
+    keys = []
+    p = Path(path)
+    try:
+        if not p.exists() or p.is_symlink() or not p.is_file():
+            return keys
+        text = p.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return keys
+    idx = 0
+    for line_no, raw in enumerate(text.splitlines()):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        tokens = line.split()
+        type_at = next((i for i, tok in enumerate(tokens) if tok in _SSH_KEY_TYPES), None)
+        if type_at is None:
+            continue
+        candidate = " ".join(tokens[type_at:])
+        try:
+            parsed = parse_openssh_pubkey(candidate)
+        except ValueError:
+            continue
+        idx += 1
+        parsed["index"] = idx
+        parsed["line_no"] = line_no
+        parsed["raw"] = raw
+        keys.append(parsed)
+    return keys
+
+
+def _ssh_perm_audit(ssh_dir, auth_path):
+    report = {"ssh_dir": str(ssh_dir), "authorized_keys": str(auth_path),
+              "ssh_dir_mode": None, "authorized_keys_mode": None,
+              "ok": True, "issues": []}
+    try:
+        if Path(ssh_dir).exists():
+            mode = stat.S_IMODE(Path(ssh_dir).stat().st_mode)
+            report["ssh_dir_mode"] = oct(mode)
+            if mode != 0o700:
+                report["ok"] = False
+                report["issues"].append(f"{ssh_dir} 权限是 {oct(mode)}，应为 0700")
+        if Path(auth_path).exists():
+            mode = stat.S_IMODE(Path(auth_path).stat().st_mode)
+            report["authorized_keys_mode"] = oct(mode)
+            if mode != 0o600:
+                report["ok"] = False
+                report["issues"].append(f"{auth_path} 权限是 {oct(mode)}，应为 0600")
+    except OSError as e:
+        report["ok"] = False
+        report["issues"].append(str(e))
+    return report
+
+
+def _ssh_service_unit():
+    if which("systemctl"):
+        for name in ("ssh", "sshd"):
+            code, out, _ = run(["systemctl", "show", "-p", "LoadState", "--value",
+                                f"{name}.service"])
+            if code == 0 and (out or "").strip() == "loaded":
+                return name
+    if Path("/etc/debian_version").exists():
+        return "ssh"
+    return "sshd"
+
+
+def _ssh_socket_info():
+    info = {"unit": None, "enabled": False, "active": False, "listen": []}
+    if not which("systemctl"):
+        return info
+    for unit in ("ssh.socket", "sshd.socket"):
+        enabled = run(["systemctl", "is-enabled", unit])[1] == "enabled"
+        active = run(["systemctl", "is-active", unit])[1] == "active"
+        if not (enabled or active or run(["systemctl", "cat", unit])[0] == 0):
+            continue
+        info.update(unit=unit, enabled=enabled, active=active)
+        _, listen, _ = run(["systemctl", "show", "-p", "Listen", "--value", unit])
+        ports = []
+        for m in re.finditer(r":(\d+)\b", listen or ""):
+            ports.append(int(m.group(1)))
+        dropin = SSH_SOCKET_DROPIN
+        if dropin.is_file() and not dropin.is_symlink():
+            try:
+                for line in dropin.read_text(errors="ignore").splitlines():
+                    m = re.match(r"\s*ListenStream\s*=\s*(\d+)\s*$", line)
+                    if m:
+                        ports.append(int(m.group(1)))
+            except OSError:
+                pass
+        info["listen"] = sorted(set(ports))
+        break
+    return info
+
+
+def _ssh_effective_ports(active=None, config_path=None):
+    ports = set()
+    sock = _ssh_socket_info()
+    if sock.get("active") or sock.get("enabled"):
+        ports.update(sock.get("listen") or [])
+    raw = (active or {}).get("port")
+    if raw:
+        for tok in str(raw).split():
+            if tok.isdigit():
+                ports.add(int(tok))
+    if not ports:
+        ports.add(_ssh_config_port(active or {}, config_path or SSH_CONFIG_PATH))
+    try:
+        for item in listening_ports():
+            if item.get("process") in ("sshd", "ssh") and item.get("proto") == "tcp":
+                ports.add(int(item["port"]))
+    except Exception:  # noqa: BLE001
+        pass
+    return sorted(p for p in ports if 1 <= p <= 65535)
+
+
+def _ssh_list_backups(backup_dir=None):
+    root = _ssh_backup_root(backup_dir)
+    items = []
+    if not root.is_dir():
+        return items
+    for child in sorted(root.iterdir(), reverse=True):
+        if not child.is_dir() or child.is_symlink():
+            continue
+        meta = {}
+        meta_path = child / "meta.json"
+        if not meta_path.is_file():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        items.append({"id": child.name, "path": str(child),
+                      "created": meta.get("created") or child.name,
+                      "files": meta.get("files") or []})
+    return items
+
+
+def _ssh_sudo_users():
+    names = set()
+    for group_name in ("sudo", "wheel", "admin"):
+        try:
+            grp_info = grp.getgrnam(group_name)
+        except KeyError:
+            continue
+        names.update(grp_info.gr_mem)
+        for ent in pwd.getpwall():
+            if ent.pw_gid == grp_info.gr_gid and ent.pw_name != "root":
+                names.add(ent.pw_name)
+    for sudoers in [Path("/etc/sudoers"), *sorted(Path("/etc/sudoers.d").glob("*")
+                                                 if Path("/etc/sudoers.d").is_dir() else [])]:
+        if not sudoers.is_file() or sudoers.is_symlink():
+            continue
+        try:
+            text = sudoers.read_text(errors="ignore")
+        except OSError:
+            continue
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or line.startswith("Defaults"):
+                continue
+            user = line.split()[0]
+            if user.startswith("%") or user in ("root",):
+                continue
+            if _SSH_USER_RE.fullmatch(user):
+                names.add(user)
+    names.discard("root")
+    return sorted(names)
+
+
+def ssh_status(user=None, config_path=None, backup_dir=None, home=None):
+    """只读：生效 SSH 配置、端口、密钥、备份与风险提示。"""
+    target = _ssh_target_user(user)
+    cfg = str(config_path or SSH_CONFIG_PATH)
+    if not Path(cfg).exists():
+        try:
+            home_dir = _ssh_user_home(target, home)
+            keys = _ssh_parse_authorized_keys(home_dir / ".ssh" / "authorized_keys")
+        except (ValueError, OSError):
+            keys = []
+        return {
+            "installed": False,
+            "user": target,
+            "users": _ssh_login_users(),
+            "service": None,
+            "socket": {"unit": None, "enabled": False, "active": False, "listen": []},
+            "ports": [],
+            "port": None,
+            "settings": {},
+            "keys": keys,
+            "key_count": len(keys),
+            "permissions": {},
+            "backups": _ssh_list_backups(backup_dir),
+            "risk_warnings": [],
+            "config_error": None,
+            "detail": "未安装 OpenSSH 服务",
+            "sudo_users": _ssh_sudo_users(),
+        }
+    active, err = _sshd_effective_settings(cfg)
+    sock = _ssh_socket_info() if _ssh_live(cfg) else {
+        "unit": None, "enabled": False, "active": False, "listen": []}
+    ports = _ssh_effective_ports(active, cfg) if active else []
+    try:
+        home_dir = _ssh_user_home(target, home)
+    except ValueError as e:
+        return {"error": str(e), "user": target}
+    ssh_dir = home_dir / ".ssh"
+    auth_path = ssh_dir / "authorized_keys"
+    try:
+        keys = _ssh_parse_authorized_keys(auth_path)
+        perms = _ssh_perm_audit(ssh_dir, auth_path)
+    except OSError:
+        keys = []
+        perms = {"ok": False, "issues": [f"无权读取 {auth_path}（试试 sudo）"]}
+    warnings = []
+    settings = active or {}
+    pwd_auth = (settings.get("passwordauthentication") or "yes").lower()
+    root_login = (settings.get("permitrootlogin") or "yes").lower()
+    if pwd_auth != "no":
+        warnings.append("密码登录仍开启，公网机器建议改密钥后再关")
+    if root_login in ("yes", ""):
+        warnings.append("PermitRootLogin 未限制")
+    if (settings.get("permitemptypasswords") or "no").lower() == "yes":
+        warnings.append("允许空密码，必须立刻关掉")
+    if 22 in ports:
+        warnings.append("仍在默认端口 22")
+    if not keys:
+        warnings.append(f"{target} 还没有可用公钥")
+    if not perms.get("ok"):
+        warnings.extend(perms.get("issues") or [])
+    if err:
+        warnings.append("读不到完整 SSH 配置：" + str(err))
+    return {
+        "installed": True,
+        "detail": "已安装 OpenSSH 服务",
+        "user": target,
+        "users": _ssh_login_users(),
+        "service": _ssh_service_unit() if _ssh_live(cfg) else "ssh",
+        "socket": sock,
+        "ports": ports,
+        "port": ports[0] if ports else 22,
+        "settings": {
+            "port": ports[0] if ports else 22,
+            "passwordauthentication": settings.get("passwordauthentication"),
+            "kbdinteractiveauthentication": settings.get("kbdinteractiveauthentication")
+            or settings.get("challengeresponseauthentication"),
+            "permitrootlogin": settings.get("permitrootlogin"),
+            "pubkeyauthentication": settings.get("pubkeyauthentication"),
+            "permitemptypasswords": settings.get("permitemptypasswords"),
+            "maxauthtries": settings.get("maxauthtries"),
+            "x11forwarding": settings.get("x11forwarding"),
+            "logingracetime": settings.get("logingracetime"),
+        },
+        "keys": keys,
+        "key_count": len(keys),
+        "permissions": perms,
+        "backups": _ssh_list_backups(backup_dir),
+        "risk_warnings": warnings,
+        "config_error": err,
+        "sudo_users": _ssh_sudo_users(),
+    }
+
+
+def _ssh_write_authorized_keys(auth_path, lines, uid, gid):
+    path = Path(auth_path)
+    if path.is_symlink():
+        raise OSError(f"{path} 是符号链接，拒绝写入")
+    text = "\n".join(lines)
+    if lines:
+        text += "\n"
+    _atomic_write(path, text, mode=0o600)
+    os.chmod(path, 0o600)
+    try:
+        os.chown(path, uid, gid)
+    except OSError:
+        if os.getuid() == 0:
+            raise
+
+
+def ssh_key_add(pubkey, user=None, apply=False, home=None, backup_dir=None):
+    parsed = parse_openssh_pubkey(pubkey)
+    target = _ssh_target_user(user)
+    home_dir = _ssh_user_home(target, home)
+    ssh_dir = home_dir / ".ssh"
+    auth_path = ssh_dir / "authorized_keys"
+    existing = _ssh_parse_authorized_keys(auth_path)
+    dup = next((k for k in existing
+                if k["type"] == parsed["type"] and k["blob"] == parsed["blob"]), None)
+    result = {"applied": False, "user": target, "key": parsed, "duplicate": bool(dup),
+              "plan": [], "error": None, "refused": False}
+    if dup:
+        result["plan"] = [f"{target} 已有相同公钥 {dup['fingerprint']}，不重复写入",
+                          "仍会校正 ~/.ssh 0700 与 authorized_keys 0600"]
+    else:
+        result["plan"] = [f"写入 {auth_path}",
+                          f"指纹 {parsed['fingerprint']}",
+                          "创建 ~/.ssh 0700、authorized_keys 0600，并校正属主"]
+    if not apply:
+        result["hint"] = "dry-run，未执行。确认后加 --apply"
+        return result
+    if os.geteuid() != 0 and target != pwd.getpwuid(os.geteuid()).pw_name:
+        result.update(refused=True, error="给其他用户加公钥需要 root")
+        return result
+    try:
+        ent = pwd.getpwnam(target)
+        uid, gid = ent.pw_uid, ent.pw_gid
+    except KeyError:
+        uid = os.geteuid()
+        gid = os.getegid()
+    try:
+        if ssh_dir.is_symlink():
+            raise OSError(f"{ssh_dir} 是符号链接，拒绝写入")
+        ssh_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(ssh_dir, 0o700)
+        try:
+            os.chown(ssh_dir, uid, gid)
+        except OSError:
+            if os.getuid() == 0:
+                raise
+        if auth_path.exists() and not dup:
+            bak_root = Path(backup_dir or SSH_KEY_BACKUP_DIR)
+            bak_root.mkdir(parents=True, exist_ok=True)
+            stamp = _unique_stamp()
+            dest = bak_root / f"authorized_keys.{target}.{stamp}"
+            shutil.copy2(auth_path, dest)
+        lines = _ssh_read_auth_lines(auth_path)
+        if not dup:
+            lines.append(parsed["line"])
+        _ssh_write_authorized_keys(auth_path, lines, uid, gid)
+        result["applied"] = True
+        result["permissions"] = _ssh_perm_audit(ssh_dir, auth_path)
+        result["keys"] = _ssh_parse_authorized_keys(auth_path)
+    except (OSError, ValueError) as e:
+        result["error"] = str(e)
+    return result
+
+
+def _ssh_match_key(keys, selector):
+    raw = str(selector or "").strip()
+    if not raw:
+        raise ValueError("需要公钥编号或指纹前缀")
+    if raw.isdigit():
+        idx = int(raw)
+        hit = next((k for k in keys if k["index"] == idx), None)
+        if not hit:
+            raise ValueError(f"没有编号为 {idx} 的公钥")
+        return hit
+    needle = raw[7:] if raw.upper().startswith("SHA256:") else raw
+    hits = [k for k in keys if k["fingerprint"].split(":", 1)[-1].startswith(needle)
+            or k["fingerprint"].startswith(raw)]
+    if not hits:
+        raise ValueError("没有匹配该指纹的公钥")
+    if len(hits) > 1:
+        raise ValueError("指纹前缀匹配到多把钥匙，请写更长一点")
+    return hits[0]
+
+
+def ssh_key_remove(selector, user=None, force=False, apply=False, home=None,
+                   config_path=None, backup_dir=None):
+    target = _ssh_target_user(user)
+    home_dir = _ssh_user_home(target, home)
+    auth_path = home_dir / ".ssh" / "authorized_keys"
+    keys = _ssh_parse_authorized_keys(auth_path)
+    chosen = _ssh_match_key(keys, selector)
+    status = ssh_status(user=target, config_path=config_path, backup_dir=backup_dir,
+                        home=home)
+    pwd_auth = str((status.get("settings") or {}).get("passwordauthentication") or "yes").lower()
+    remain = [k for k in keys if k["index"] != chosen["index"]]
+    result = {"applied": False, "user": target, "removed": chosen, "plan": [
+        f"删除 {target} 的公钥 #{chosen['index']} {chosen['fingerprint']}"
+    ], "error": None, "refused": False, "force": bool(force)}
+    if pwd_auth == "no" and not remain and not force:
+        result.update(refused=True, error=(
+            "密码登录已关闭，删掉最后一把公钥会把自己锁在门外。"
+            "确认有其他入口后再加 --force"))
+        return result
+    if not apply:
+        result["hint"] = "dry-run，未执行。确认后加 --apply"
+        return result
+    if os.geteuid() != 0 and target != pwd.getpwuid(os.geteuid()).pw_name:
+        result.update(refused=True, error="删除其他用户公钥需要 root")
+        return result
+    try:
+        ent = pwd.getpwnam(target)
+        uid, gid = ent.pw_uid, ent.pw_gid
+    except KeyError:
+        uid, gid = os.geteuid(), os.getegid()
+    try:
+        if auth_path.exists():
+            bak_root = Path(backup_dir or SSH_KEY_BACKUP_DIR)
+            bak_root.mkdir(parents=True, exist_ok=True)
+            stamp = _unique_stamp()
+            dest = bak_root / f"authorized_keys.{target}.{stamp}"
+            shutil.copy2(auth_path, dest)
+        raw_lines = _ssh_read_auth_lines(auth_path)
+        drop_at = chosen.get("line_no")
+        kept = [ln for i, ln in enumerate(raw_lines) if i != drop_at]
+        _ssh_write_authorized_keys(auth_path, kept, uid, gid)
+        result["applied"] = True
+        result["keys"] = remain
+    except OSError as e:
+        result["error"] = str(e)
+    return result
+
+
+def _sshd_dropin_files(config_path):
+    files = []
+    path = Path(config_path)
+    try:
+        text = path.read_text(errors="ignore")
+    except OSError:
+        return files
+    base = str(path.parent)
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if parts[0].lower() == "include" and len(parts) == 2:
+            files.extend(_sshd_include_files(parts[1], base))
+        if parts[0].lower() == "match":
+            break
+    return files
+
+
+def _sshd_strip_managed(text):
+    out = []
+    skipping = False
+    for raw in text.splitlines():
+        if raw.strip() == _SSH_MANAGED_BEGIN:
+            skipping = True
+            continue
+        if raw.strip() == _SSH_MANAGED_END:
+            skipping = False
+            continue
+        if not skipping:
+            out.append(raw)
+    return "\n".join(out) + ("\n" if text.endswith("\n") or text else "")
+
+
+def _sshd_comment_keys(text, keys):
+    keys = {k.lower() for k in keys}
+    out = []
+    in_match = False
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        low = stripped.lower()
+        if low.startswith("match "):
+            in_match = True
+        if (not in_match and stripped and not stripped.startswith("#")
+                and stripped.split(None, 1)[0].lower() in keys):
+            out.append("# tuxmend disabled: " + raw)
+            continue
+        out.append(raw)
+    return "\n".join(out) + ("\n" if text.endswith("\n") or text else "")
+
+
+def apply_sshd_settings(config_path, settings):
+    """按 first-match-wins 写入托管块，并注释主文件/drop-in 里会抢先生效的旧指令。"""
+    path = Path(config_path)
+    if path.is_symlink():
+        raise OSError(f"{path} 是符号链接，拒绝写入")
+    original = path.read_text(encoding="utf-8", errors="ignore") if path.exists() else ""
+    keys = set(settings)
+    body = _sshd_comment_keys(_sshd_strip_managed(original), keys)
+    block = [_SSH_MANAGED_BEGIN, MANAGED_MARKER + " ssh hardening"]
+    pretty = {
+        "port": "Port",
+        "passwordauthentication": "PasswordAuthentication",
+        "kbdinteractiveauthentication": "KbdInteractiveAuthentication",
+        "challengeresponseauthentication": "ChallengeResponseAuthentication",
+        "permitrootlogin": "PermitRootLogin",
+        "pubkeyauthentication": "PubkeyAuthentication",
+        "permitemptypasswords": "PermitEmptyPasswords",
+        "maxauthtries": "MaxAuthTries",
+        "x11forwarding": "X11Forwarding",
+        "logingracetime": "LoginGraceTime",
+    }
+    for key, value in settings.items():
+        block.append(f"{pretty.get(key, key)} {value}")
+    block.append(_SSH_MANAGED_END)
+    new_text = "\n".join(block) + "\n" + body.lstrip("\n")
+    if not new_text.endswith("\n"):
+        new_text += "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(path, new_text, mode=_file_mode(path, 0o644))
+    changed = [str(path)]
+    for dropin in _sshd_dropin_files(path):
+        if dropin.is_symlink() or not dropin.is_file():
+            continue
+        old = dropin.read_text(encoding="utf-8", errors="ignore")
+        updated = _sshd_comment_keys(old, keys)
+        if updated != old:
+            _atomic_write(dropin, updated, mode=_file_mode(dropin, 0o600))
+            changed.append(str(dropin))
+    return changed
+
+
+def _ssh_port_in_use_by_other(port):
+    try:
+        rows = listening_ports()
+    except Exception:  # noqa: BLE001
+        rows = []
+    for item in rows:
+        if int(item.get("port") or 0) != int(port):
+            continue
+        proc = (item.get("process") or "").lower()
+        if proc and proc not in ("sshd", "ssh", "systemd"):
+            return proc
+        if not proc:
+            return "unknown"
+    return None
+
+
+def _ssh_open_firewall(port):
+    notes = []
+    if which("ufw"):
+        _, status, _ = run(["ufw", "status"])
+        if "status: active" in (status or "").lower():
+            code, out, err = run(["ufw", "allow", f"{port}/tcp"])
+            notes.append({"step": f"ufw allow {port}/tcp", "code": code,
+                          "output": (out or err)[-200:]})
+    if which("firewall-cmd"):
+        state = run(["firewall-cmd", "--state"])[1]
+        if (state or "").strip() == "running":
+            code, out, err = run(["firewall-cmd", "--permanent", f"--add-port={port}/tcp"])
+            notes.append({"step": f"firewalld add {port}", "code": code,
+                          "output": (out or err)[-200:]})
+            code, out, err = run(["firewall-cmd", "--reload"])
+            notes.append({"step": "firewall-cmd --reload", "code": code,
+                          "output": (out or err)[-200:]})
+    return notes
+
+
+def _ssh_copy_backup(src, dest):
+    src, dest = Path(src), Path(dest)
+    if src.exists() and not src.is_symlink() and src.is_file():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+        return True
+    return False
+
+
+def _ssh_make_backup(config_path, backup_dir=None, extra_files=None, socket_dropin=None):
+    root = _ssh_backup_root(backup_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    stamp = _unique_stamp()
+    bundle = root / stamp
+    if bundle.exists():
+        stamp = stamp + "-" + secrets.token_hex(2)
+        bundle = root / stamp
+    bundle.mkdir(parents=True, exist_ok=False)
+    files = []
+    mapping = []
+    cfg = Path(config_path)
+    if _ssh_copy_backup(cfg, bundle / "sshd_config"):
+        files.append(str(cfg))
+        mapping.append({"src": str(cfg), "bak": "sshd_config"})
+    for dropin in _sshd_dropin_files(cfg):
+        rel = "dropins/" + dropin.name
+        if _ssh_copy_backup(dropin, bundle / rel):
+            files.append(str(dropin))
+            mapping.append({"src": str(dropin), "bak": rel})
+    drop = Path(socket_dropin or SSH_SOCKET_DROPIN)
+    existed = drop.exists()
+    if existed:
+        _ssh_copy_backup(drop, bundle / "ssh.socket.d" / drop.name)
+        files.append(str(drop))
+        mapping.append({"src": str(drop), "bak": "ssh.socket.d/" + drop.name})
+    for extra in extra_files or []:
+        p = Path(extra)
+        rel = "extra/" + p.name
+        if _ssh_copy_backup(p, bundle / rel):
+            files.append(str(p))
+            mapping.append({"src": str(p), "bak": rel})
+    meta = {"created": stamp, "files": files, "mapping": mapping,
+            "socket_dropin_existed": existed, "socket_dropin": str(drop),
+            "config_path": str(cfg)}
+    _atomic_write(bundle / "meta.json", json.dumps(meta, ensure_ascii=False, indent=2),
+                  mode=0o600)
+    return stamp, bundle, meta
+
+
+def _ssh_restore_bundle(bundle, config_path=None, socket_dropin=None):
+    bundle = Path(bundle)
+    meta = json.loads((bundle / "meta.json").read_text(encoding="utf-8"))
+    restored = []
+    for item in meta.get("mapping") or []:
+        src = Path(item["src"])
+        bak = bundle / item["bak"]
+        if bak.is_file():
+            src.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(bak, src)
+            restored.append(str(src))
+    drop = Path(socket_dropin or meta.get("socket_dropin") or SSH_SOCKET_DROPIN)
+    if not meta.get("socket_dropin_existed") and drop.exists() and not drop.is_symlink():
+        try:
+            text = drop.read_text(errors="ignore")
+        except OSError:
+            text = ""
+        if MANAGED_MARKER in text or "tuxmend" in text:
+            drop.unlink()
+            restored.append(str(drop) + " (removed)")
+    return restored, meta
+
+
+def _ssh_validate_and_reload(config_path, live, service, socket_info):
+    cfg = Path(config_path)
+    cmd = ["sshd", "-t"] if live else ["sshd", "-t", "-f", str(cfg)]
+    if which("sshd"):
+        code, out, err = run(cmd, timeout=15)
+        if code != 0:
+            return False, (err or out or "sshd -t 失败")
+    elif live:
+        return False, "找不到 sshd，无法校验配置"
+    if not live:
+        return True, "非系统配置，跳过 reload"
+    unit = service or _ssh_service_unit()
+    if socket_info.get("active") or socket_info.get("enabled"):
+        run(["systemctl", "daemon-reload"], timeout=30)
+        sock_unit = socket_info.get("unit") or "ssh.socket"
+        code, out, err = run(["systemctl", "restart", sock_unit], timeout=30)
+        if code != 0:
+            return False, (err or out or f"重启 {sock_unit} 失败")
+    code, out, err = run(["systemctl", "reload", unit], timeout=30)
+    if code != 0:
+        code, out, err = run(["systemctl", "restart", unit], timeout=30)
+        if code != 0:
+            return False, (err or out or f"重载 {unit} 失败")
+    return True, "已校验并重载 SSH"
+
+
+def _yesno(value):
+    return "yes" if value else "no"
+
+
+def ssh_harden(port=None, password_auth=None, permit_root_login=None,
+               pubkey_auth=None, permit_empty_passwords=None, max_auth_tries=None,
+               x11_forwarding=None, login_grace_time=None, open_firewall=None,
+               user=None, force=False, apply=False, config_path=None,
+               backup_dir=None, socket_dropin=None, home=None):
+    cfg = Path(config_path or SSH_CONFIG_PATH)
+    live = _ssh_live(cfg)
+    target = _ssh_target_user(user)
+    status = ssh_status(user=target, config_path=str(cfg), backup_dir=backup_dir,
+                        home=home)
+    result = {"applied": False, "plan": [], "results": [], "error": None,
+              "refused": False, "reminder": _SSH_CLOUD_REMINDER,
+              "status": status, "force": bool(force)}
+    if status.get("installed") is False:
+        result.update(refused=True, error="未安装 OpenSSH 服务")
+        return result
+    settings = {}
+    current_port = status.get("port") or 22
+    if port is not None:
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            result.update(refused=True, error="端口必须是整数")
+            return result
+        if port != 22 and not (1024 <= port <= 65535):
+            result.update(refused=True, error="SSH 端口只接受 22 或 1024..65535")
+            return result
+        other = _ssh_port_in_use_by_other(port) if live else None
+        if other and port != current_port:
+            result.update(refused=True, error=f"端口 {port} 已被非 sshd 进程占用：{other}")
+            return result
+        settings["port"] = str(port)
+        result["plan"].append(f"SSH 端口 {current_port} → {port}")
+    if password_auth is not None:
+        if password_auth is False:
+            keys = status.get("keys") or []
+            root_keys = keys
+            if target != "root":
+                try:
+                    root_status = ssh_status(user="root", config_path=str(cfg),
+                                             backup_dir=backup_dir)
+                    root_keys = root_status.get("keys") or []
+                except Exception:  # noqa: BLE001
+                    root_keys = []
+            if not keys and not root_keys and not force:
+                result.update(refused=True, error=(
+                    "关闭密码登录前，目标用户或 root 的 authorized_keys 里至少要有一把有效公钥。"
+                    "先 tmd ssh add-key，或确认风险后加 --force"))
+                return result
+            settings["passwordauthentication"] = "no"
+            settings["kbdinteractiveauthentication"] = "no"
+            settings["challengeresponseauthentication"] = "no"
+            result["plan"].append("关闭密码登录和键盘交互认证")
+        else:
+            settings["passwordauthentication"] = "yes"
+            result["plan"].append("重新打开密码登录")
+    if permit_root_login is not None:
+        val = str(permit_root_login).strip().lower()
+        if val not in ("no", "prohibit-password", "yes"):
+            result.update(refused=True, error="PermitRootLogin 只接受 no / prohibit-password / yes")
+            return result
+        if val == "no" and not (status.get("sudo_users") or []) and not force:
+            result.update(refused=True, error=(
+                "没有可 sudo 的非 root 用户，PermitRootLogin no 可能让你无法管理机器。"
+                "先建好 sudo 用户，或确认风险后加 --force"))
+            return result
+        settings["permitrootlogin"] = val
+        result["plan"].append(f"PermitRootLogin {val}")
+    if pubkey_auth is not None:
+        settings["pubkeyauthentication"] = _yesno(bool(pubkey_auth))
+        result["plan"].append("PubkeyAuthentication " + settings["pubkeyauthentication"])
+    if permit_empty_passwords is not None:
+        settings["permitemptypasswords"] = _yesno(bool(permit_empty_passwords))
+        result["plan"].append("PermitEmptyPasswords " + settings["permitemptypasswords"])
+    if max_auth_tries is not None:
+        try:
+            tries = int(max_auth_tries)
+        except (TypeError, ValueError):
+            result.update(refused=True, error="MaxAuthTries 必须是整数")
+            return result
+        if not 1 <= tries <= 10:
+            result.update(refused=True, error="MaxAuthTries 有效范围 1..10，建议 3")
+            return result
+        settings["maxauthtries"] = str(tries)
+        result["plan"].append(f"MaxAuthTries {tries}")
+    if x11_forwarding is not None:
+        settings["x11forwarding"] = _yesno(bool(x11_forwarding))
+        result["plan"].append("X11Forwarding " + settings["x11forwarding"])
+    if login_grace_time is not None:
+        try:
+            grace = int(login_grace_time)
+        except (TypeError, ValueError):
+            result.update(refused=True, error="LoginGraceTime 必须是整数")
+            return result
+        if not 10 <= grace <= 300:
+            result.update(refused=True, error="LoginGraceTime 有效范围 10..300，建议 30")
+            return result
+        settings["logingracetime"] = str(grace)
+        result["plan"].append(f"LoginGraceTime {grace}")
+    if not settings:
+        result.update(refused=True, error="没有要改的 SSH 项")
+        return result
+    port_changed = "port" in settings and int(settings["port"]) != int(current_port)
+    if open_firewall is None:
+        open_firewall = bool(port_changed)
+    sock = status.get("socket") or {}
+    if port_changed:
+        result["plan"].append("改端口前先放行新端口（不立刻删旧规则）")
+        if sock.get("active") or sock.get("enabled"):
+            result["plan"].append("检测到 ssh.socket，将写入 ListenStream 覆盖")
+    result["plan"].append("写入前备份，sshd -t 失败会自动回滚")
+    result["settings"] = settings
+    if not apply:
+        result["hint"] = "dry-run，未执行。确认后：sudo tmd ssh harden ... --apply"
+        return result
+    if live and os.geteuid() != 0:
+        result.update(refused=True, error="需要 root：sudo tmd ssh harden --apply")
+        return result
+    drop = Path(socket_dropin or SSH_SOCKET_DROPIN)
+    stamp, bundle, _meta = _ssh_make_backup(cfg, backup_dir, socket_dropin=drop)
+    result["backup_id"] = stamp
+    try:
+        changed = apply_sshd_settings(cfg, settings)
+        result["results"].append({"step": "写 sshd 配置", "code": 0,
+                                  "output": "、".join(changed)})
+        if port_changed and (sock.get("active") or sock.get("enabled") or not live):
+            drop.parent.mkdir(parents=True, exist_ok=True)
+            text = (MANAGED_MARKER + " ssh.socket port\n[Socket]\nListenStream=\n"
+                    f"ListenStream={settings['port']}\n")
+            _atomic_write(drop, text, mode=0o644)
+            result["results"].append({"step": f"写 {drop}", "code": 0,
+                                      "output": f"ListenStream={settings['port']}"})
+        if live and port_changed and open_firewall:
+            result["results"].extend(_ssh_open_firewall(int(settings["port"])))
+        ok, detail = _ssh_validate_and_reload(cfg, live, status.get("service"), sock)
+        result["results"].append({"step": "sshd -t / reload", "code": 0 if ok else 1,
+                                  "output": detail})
+        if not ok:
+            _ssh_restore_bundle(bundle, cfg, drop)
+            if live:
+                _ssh_validate_and_reload(cfg, live, status.get("service"), sock)
+            result["error"] = "SSH 校验或重载失败，已自动回滚：" + detail
+            result["rolled_back"] = True
+            return result
+        result["applied"] = True
+        result["status"] = ssh_status(user=target, config_path=str(cfg),
+                                      backup_dir=backup_dir, home=home)
+    except Exception as e:  # noqa: BLE001
+        try:
+            _ssh_restore_bundle(bundle, cfg, drop)
+            result["rolled_back"] = True
+        except Exception:  # noqa: BLE001
+            pass
+        result["error"] = f"SSH 加固失败，已尝试回滚：{e}"
+    return result
+
+
+def ssh_restore(backup_id=None, apply=False, backup_dir=None, config_path=None,
+                socket_dropin=None):
+    backups = _ssh_list_backups(backup_dir)
+    result = {"applied": False, "plan": [], "results": [], "error": None,
+              "refused": False, "backups": backups, "reminder": _SSH_CLOUD_REMINDER}
+    if not backups:
+        result.update(refused=True, error="没有可还原的 SSH 备份")
+        return result
+    chosen = None
+    if backup_id:
+        chosen = next((b for b in backups if b["id"] == str(backup_id)), None)
+        if not chosen:
+            result.update(refused=True, error=f"找不到备份 {backup_id}")
+            return result
+    else:
+        chosen = backups[0]
+    result["backup_id"] = chosen["id"]
+    result["plan"] = [f"还原 SSH 备份 {chosen['id']}", "sshd -t 通过后再 reload"]
+    if not apply:
+        result["hint"] = "dry-run，未执行。确认后加 --apply"
+        return result
+    live = _ssh_live(config_path)
+    if live and os.geteuid() != 0:
+        result.update(refused=True, error="需要 root：sudo tmd ssh restore --apply")
+        return result
+    bundle = Path(chosen["path"])
+    if not (bundle / "meta.json").is_file():
+        result.update(refused=True, error=f"备份 {chosen['id']} 缺少 meta.json，拒绝还原")
+        return result
+    restored, _meta = _ssh_restore_bundle(bundle, config_path, socket_dropin)
+    result["results"].append({"step": "还原文件", "code": 0,
+                              "output": "、".join(restored) or "无文件"})
+    sock = _ssh_socket_info() if live else {}
+    ok, detail = _ssh_validate_and_reload(config_path or SSH_CONFIG_PATH, live,
+                                          _ssh_service_unit() if live else "ssh", sock)
+    result["results"].append({"step": "sshd -t / reload", "code": 0 if ok else 1,
+                              "output": detail})
+    if not ok:
+        result["error"] = detail
+        return result
+    result["applied"] = True
+    return result
+
+
+def _fail2ban_status():
+    installed = which("fail2ban-client")
+    active = False
+    sshd_jail = False
+    detail = "未安装，公网 SSH 建议装"
+    if installed:
+        detail = "已安装"
+        if which("systemctl"):
+            active = run(["systemctl", "is-active", "fail2ban"])[1] == "active"
+        code, out, _ = run(["fail2ban-client", "status", "sshd"])
+        sshd_jail = code == 0 and "sshd" in (out or "").lower() or (
+            code == 0 and "Status for the jail" in (out or ""))
+        if not sshd_jail:
+            code, out, _ = run(["fail2ban-client", "status"])
+            sshd_jail = "sshd" in (out or "")
+        if active and sshd_jail:
+            detail = "已运行，sshd 监狱已启用"
+        elif active:
+            detail = "fail2ban 在运行，但 sshd 监狱未确认启用"
+        else:
+            detail = "已安装但未运行"
+    return {"installed": installed, "active": active, "sshd_jail": sshd_jail,
+            "detail": detail,
+            "ok": bool(installed and active and sshd_jail)}
+
+
+def security_status():
+    fail2ban = _fail2ban_status()
+    auto = auto_update_status()
+    sysctl = []
+    all_ok = True
+    for key, want in SECURITY_NET_SYSCTL.items():
+        cur = _read_sysctl(key)
+        ok = cur == want
+        if not ok:
+            all_ok = False
+        sysctl.append({"key": key, "current": cur, "recommended": want, "ok": ok})
+    managed = SECURITY_SYSCTL_FILE.exists() and not SECURITY_SYSCTL_FILE.is_symlink()
+    return {
+        "fail2ban": fail2ban,
+        "auto_updates": auto,
+        "network": {"items": sysctl, "ok": all_ok, "managed": managed,
+                    "file": str(SECURITY_SYSCTL_FILE)},
+    }
+
+
+def security_harden_network(apply=False, restore=False, sysctl_file=None,
+                            state_file=None):
+    target = Path(sysctl_file or SECURITY_SYSCTL_FILE)
+    state_path = Path(state_file or SECURITY_SYSCTL_STATE)
+    result = {"applied": False, "plan": [], "results": [], "error": None,
+              "refused": False, "restore": bool(restore),
+              "status": security_status() if sysctl_file is None else None}
+    if restore:
+        result["plan"] = [f"删除 {target}（仅限 tuxmend 管理）",
+                          "按记录还原这 7 个内核网络 sysctl"]
+        if not apply:
+            result["hint"] = "dry-run，未执行。确认后加 --apply"
+            return result
+        if os.geteuid() != 0 and str(target) == str(SECURITY_SYSCTL_FILE):
+            result.update(refused=True, error="需要 root")
+            return result
+        originals = {}
+        if state_path.is_file():
+            try:
+                originals = json.loads(state_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                originals = {}
+        if target.exists() and not target.is_symlink():
+            try:
+                ours = MANAGED_MARKER in target.read_text(errors="ignore")
+            except OSError:
+                ours = False
+            if not ours:
+                result.update(refused=True, error=f"{target} 不是 tuxmend 管理的，拒绝删除")
+                return result
+            target.unlink()
+        sysctl = _sysctl_bin()
+        pending = [(key, value) for key, value in (originals.get("originals") or {}).items()
+                   if key in SECURITY_NET_SYSCTL and value is not None]
+        if pending and not sysctl:
+            result.update(applied=False, error="找不到 sysctl（已查 PATH、/usr/sbin、/sbin）")
+            return result
+        for key, value in pending:
+            code, out, err = run([sysctl, "-w", f"{key}={value}"])
+            result["results"].append({"step": f"还原 {key}", "code": code,
+                                      "output": (out or err)[-200:]})
+        result["applied"] = True
+        return result
+    result["plan"] = [f"写入 {target}"] + [
+        f"{k}={v}" for k, v in SECURITY_NET_SYSCTL.items()] + [f"sysctl -p {target}"]
+    if not apply:
+        result["hint"] = "dry-run，未执行。确认后：sudo tmd security net --apply"
+        return result
+    if os.geteuid() != 0 and str(target) == str(SECURITY_SYSCTL_FILE):
+        result.update(refused=True, error="需要 root：sudo tmd security net --apply")
+        return result
+    if target.is_symlink():
+        result.update(refused=True, error=f"{target} 是符号链接，拒绝写入")
+        return result
+    if target.exists() and MANAGED_MARKER not in target.read_text(errors="ignore"):
+        result.update(refused=True, error=f"{target} 已存在且不是 tuxmend 管理的")
+        return result
+    saved = {}
+    if state_path.is_file():
+        try:
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = {}
+    originals = dict(saved.get("originals") or {})
+    for key in SECURITY_NET_SYSCTL:
+        originals.setdefault(key, _read_sysctl(key))
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(state_path, json.dumps({"originals": originals}, indent=2),
+                      mode=0o600)
+        lines = [MANAGED_MARKER + " kernel network security"]
+        lines += [f"{k} = {v}" for k, v in SECURITY_NET_SYSCTL.items()]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(target, "\n".join(lines) + "\n", mode=0o644)
+        sysctl = _sysctl_bin()
+        if not sysctl:
+            result.update(applied=False, error="找不到 sysctl（已查 PATH、/usr/sbin、/sbin）")
+            return result
+        code, out, err = run([sysctl, "-p", str(target)], timeout=30)
+        result["results"].append({"step": f"sysctl -p {target}", "code": code,
+                                  "output": (out or err)[-200:]})
+        if code != 0:
+            for key, value in originals.items():
+                if key in SECURITY_NET_SYSCTL and value is not None:
+                    run([sysctl, "-w", f"{key}={value}"])
+            result["error"] = "sysctl -p 失败，已尝试还原运行时值"
+            return result
+        result["applied"] = True
+    except OSError as e:
+        result["error"] = str(e)
+    return result
+
+
+def security_enable_fail2ban(apply=False, jail_file=None):
+    target = Path(jail_file or FAIL2BAN_JAIL_FILE)
+    ports = _ssh_listen_ports() or {22}
+    port_s = ",".join(str(p) for p in sorted(ports))
+    result = {"applied": False, "plan": [], "results": [], "error": None,
+              "refused": False, "status": _fail2ban_status()}
+    if not SSH_CONFIG_PATH.exists() and not which("sshd"):
+        result["plan"].append("未安装 OpenSSH 服务，暂不配置 sshd 监狱")
+        result["hint"] = "先安装 openssh-server，再启用 fail2ban sshd 防护"
+        if not apply:
+            return result
+    pm = pkg_manager()
+    if not which("fail2ban-client"):
+        if pm == "apt-get":
+            result["plan"].append("apt-get install -y fail2ban")
+        elif pm in ("dnf", "yum"):
+            result["plan"].append(f"{pm} install -y fail2ban")
+        else:
+            result["plan"].append("请先安装 fail2ban")
+    result["plan"] += [f"写入 {target}，监听 SSH 端口 {port_s}",
+                       "systemctl enable --now fail2ban"]
+    if not apply:
+        result["hint"] = "dry-run，未执行。确认后加 --apply"
+        return result
+    if os.geteuid() != 0 and str(target) == str(FAIL2BAN_JAIL_FILE):
+        result.update(refused=True, error="需要 root")
+        return result
+    if not which("fail2ban-client"):
+        if pm == "apt-get":
+            code, out, err = run(["apt-get", "install", "-y", "fail2ban"], timeout=300)
+        elif pm in ("dnf", "yum"):
+            code, out, err = run([pm, "install", "-y", "fail2ban"], timeout=300)
+        else:
+            result.update(refused=True, error="当前系统请手动安装 fail2ban")
+            return result
+        result["results"].append({"step": "安装 fail2ban", "code": code,
+                                  "output": (out or err)[-200:]})
+        if code != 0:
+            result["error"] = "安装 fail2ban 失败"
+            return result
+    if target.is_symlink():
+        result.update(refused=True, error=f"{target} 是符号链接，拒绝写入")
+        return result
+    text = (f"{MANAGED_MARKER} fail2ban sshd\n[sshd]\nenabled = true\n"
+            f"port = {port_s}\nmaxretry = 5\nfindtime = 10m\nbantime = 1h\n")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(target, text, mode=0o644)
+    except OSError as e:
+        result["error"] = str(e)
+        return result
+    if which("systemctl"):
+        for cmd in (["systemctl", "enable", "--now", "fail2ban"],
+                    ["systemctl", "restart", "fail2ban"]):
+            code, out, err = run(cmd, timeout=60)
+            result["results"].append({"step": " ".join(cmd), "code": code,
+                                      "output": (out or err)[-200:]})
+    result["applied"] = True
+    result["status"] = _fail2ban_status()
+    return result
+
+
+def security_enable_auto_updates(apply=False):
+    pm = pkg_manager()
+    result = {"applied": False, "plan": [], "results": [], "error": None,
+              "refused": False, "status": auto_update_status()}
+    if pm == "apt-get" and not which("unattended-upgrade"):
+        result["plan"].append("apt-get install -y unattended-upgrades")
+    if pm in ("dnf", "yum") and not which("dnf-automatic") and not Path(
+            "/usr/lib/systemd/system/dnf-automatic.timer").exists():
+        result["plan"].append(f"{pm} install -y dnf-automatic")
+    inner = do_auto_update(True, apply=False)
+    result["plan"].extend(inner.get("plan") or [])
+    if inner.get("refused"):
+        result.update(refused=True, error=inner.get("error"))
+        return result
+    if not apply:
+        result["hint"] = "dry-run，未执行。确认后加 --apply"
+        return result
+    if os.geteuid() != 0:
+        result.update(refused=True, error="需要 root")
+        return result
+    if pm == "apt-get" and not which("unattended-upgrade"):
+        code, out, err = run(["apt-get", "install", "-y", "unattended-upgrades"],
+                             timeout=300)
+        result["results"].append({"step": "安装 unattended-upgrades", "code": code,
+                                  "output": (out or err)[-200:]})
+    if pm in ("dnf", "yum"):
+        timer_unit = Path("/usr/lib/systemd/system/dnf-automatic.timer")
+        if not timer_unit.exists():
+            code, out, err = run([pm, "install", "-y", "dnf-automatic"], timeout=300)
+            result["results"].append({"step": "安装 dnf-automatic", "code": code,
+                                      "output": (out or err)[-200:]})
+    done = do_auto_update(True, apply=True)
+    result["results"].extend(done.get("results") or [])
+    result["applied"] = bool(done.get("applied")) and not done.get("error")
+    result["error"] = done.get("error")
+    result["status"] = auto_update_status()
+    return result
+
+
+def forward_status(sysctl_file=None):
+    ipv4 = _read_sysctl("net.ipv4.ip_forward")
+    ipv6 = _read_sysctl("net.ipv6.conf.all.forwarding")
+    target = Path(sysctl_file or FORWARD_SYSCTL_FILE)
+    managed = target.exists() and not target.is_symlink()
+    return {
+        "ipv4": ipv4, "ipv6": ipv6,
+        "ipv4_on": ipv4 == "1", "ipv6_on": ipv6 == "1",
+        "managed": managed, "file": str(target),
+        "note": "默认不开启。Docker / WireGuard / Tailscale / 中转节点才需要。",
+    }
+
+
+def _parse_on_off(value):
+    if value is None or value == "":
+        return None
+    raw = str(value).strip().lower()
+    if raw in ("on", "yes", "true", "1"):
+        return True
+    if raw in ("off", "no", "false", "0"):
+        return False
+    raise ValueError("只接受 on 或 off")
+
+
+def do_forward(ipv4=None, ipv6=None, apply=False, sysctl_file=None):
+    try:
+        ipv4_flag = _parse_on_off(ipv4) if not isinstance(ipv4, bool) else ipv4
+        ipv6_flag = _parse_on_off(ipv6) if not isinstance(ipv6, bool) else ipv6
+    except ValueError as e:
+        return {"applied": False, "error": str(e), "refused": True, "plan": []}
+    target = Path(sysctl_file or FORWARD_SYSCTL_FILE)
+    status = forward_status(target)
+    result = {"applied": False, "plan": [], "results": [], "error": None,
+              "refused": False, "status": status}
+    desired = {}
+    if ipv4_flag is not None:
+        desired["net.ipv4.ip_forward"] = "1" if ipv4_flag else "0"
+    if ipv6_flag is not None:
+        desired["net.ipv6.conf.all.forwarding"] = "1" if ipv6_flag else "0"
+    if not desired:
+        result["plan"] = ["查看当前转发状态"]
+        result["hint"] = "未指定 --ipv4/--ipv6，只显示状态"
+        return result
+    result["plan"] = [f"{k}={v}" for k, v in desired.items()] + [f"写入 {target}", "sysctl -w"]
+    result["plan"].append("不会在普通 optimize 里自动打开转发")
+    if not apply:
+        result["hint"] = "dry-run，未执行。确认后加 --apply"
+        return result
+    if os.geteuid() != 0 and str(target) == str(FORWARD_SYSCTL_FILE):
+        result.update(refused=True, error="需要 root：sudo tmd forward --apply")
+        return result
+    if target.is_symlink():
+        result.update(refused=True, error=f"{target} 是符号链接，拒绝写入")
+        return result
+    if target.exists() and MANAGED_MARKER not in target.read_text(errors="ignore"):
+        result.update(refused=True, error=f"{target} 已存在且不是 tuxmend 管理的")
+        return result
+    state_path = FORWARD_SYSCTL_STATE
+    saved = {}
+    if state_path.is_file():
+        try:
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = {}
+    originals = dict(saved.get("originals") or {})
+    for key in ("net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"):
+        originals.setdefault(key, _read_sysctl(key))
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(state_path, json.dumps({"originals": originals}, indent=2),
+                      mode=0o600)
+    except OSError:
+        pass
+    current = {}
+    if target.exists():
+        for line in target.read_text(errors="ignore").splitlines():
+            m = re.match(r"\s*([\w.]+)\s*=\s*(\S+)", line)
+            if m:
+                current[m.group(1)] = m.group(2)
+    merged = {**current, **desired}
+    lines = [MANAGED_MARKER + " ip forwarding；默认不自动开启"]
+    lines += [f"{k} = {v}" for k, v in sorted(merged.items())]
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(target, "\n".join(lines) + "\n", mode=0o644)
+        for key, value in desired.items():
+            code, out, err = run(["sysctl", "-w", f"{key}={value}"])
+            result["results"].append({"step": f"{key}={value}", "code": code,
+                                      "output": (out or err)[-200:]})
+            if code != 0:
+                result["error"] = f"设置 {key} 失败"
+                return result
+        result["applied"] = True
+        result["status"] = forward_status(target)
+    except OSError as e:
+        result["error"] = str(e)
+    return result
+
+
+def _bbr_module_loadable():
+    if not which("modprobe"):
+        return False
+    code, _, _ = run(["modprobe", "-n", "tcp_bbr"], timeout=10)
+    return code == 0
+
+
+def parse_swap_size(spec):
+    raw = str(spec or "").strip().upper().replace(" ", "")
+    m = re.fullmatch(r"(\d+)([MG])", raw)
+    if not m:
+        raise ValueError("Swap 大小格式如 512M / 1G / 2G / 4G / 8G")
+    n, unit = int(m.group(1)), m.group(2)
+    if n <= 0:
+        raise ValueError("Swap 大小必须大于 0")
+    mb = n if unit == "M" else n * 1024
+    if mb < 256 or mb > 64 * 1024:
+        raise ValueError("Swap 大小需在 256M～64G 之间")
+    label = f"{n}{unit}"
+    return mb, label
+
+
+def swap_status(swap_path=None, fstab=None, state_dir=None):
+    info = _tuxmend_swap_info(swap_path, fstab, state_dir)
+    blockers = _swap_blockers()
+    total = used = free = None
+    try:
+        text = Path("/proc/swaps").read_text()
+        rows = [ln.split() for ln in text.splitlines()[1:] if ln.strip()]
+        total = sum(int(r[2]) * 1024 for r in rows if len(r) >= 4 and r[2].isdigit())
+        used = sum(int(r[3]) * 1024 for r in rows if len(r) >= 4 and r[3].isdigit())
+        free = (total - used) if total is not None and used is not None else None
+    except OSError:
+        pass
+    mem = mem_info()
+    return {
+        "path": info["path"], "ours": info["ours"], "exists": info["exists"],
+        "marked": info["marked"], "blockers": blockers,
+        "total": total, "used": used, "free": free,
+        "memory_total": mem.get("total"),
+        "sizes": ["512M", "1G", "2G", "4G", "8G"],
+        "note": "小内存机器会自动建议；任意内存都可手动创建 tuxmend Swap。",
+    }
+
+
+def do_swap(action="status", size=None, apply=False, swap_path=None, fstab=None,
+            state_dir=None):
+    action = str(action or "status").strip().lower()
+    status = swap_status(swap_path, fstab, state_dir)
+    result = {"applied": False, "action": action, "plan": [], "results": [],
+              "error": None, "refused": False, "status": status}
+    if action in ("status", "show", ""):
+        return result
+    blockers = status.get("blockers") or []
+    if blockers:
+        result.update(refused=True, error="；".join(blockers))
+        return result
+    spath = Path(swap_path or SWAP_FILE)
+    fstab_path = Path(fstab or "/etc/fstab")
+    if action == "remove":
+        if not status.get("ours"):
+            result.update(refused=True, error="没有 tuxmend 管理的 swapfile，拒绝删除其他 Swap")
+            return result
+        plan = _restore_tuxmend_swap(_state_load(state_dir), swap_path, fstab, apply=False)
+        result["plan"] = plan.get("plan") or []
+        if not apply:
+            result["hint"] = "dry-run，未执行。确认后加 --apply"
+            return result
+        if os.geteuid() != 0:
+            result.update(refused=True, error="需要 root：sudo tmd swap remove --apply")
+            return result
+        state = _state_load(state_dir)
+        done = _restore_tuxmend_swap(state, swap_path, fstab, apply=True)
+        try:
+            _state_save(state, state_dir)
+        except OSError:
+            pass
+        result["results"] = done.get("results") or []
+        result["error"] = done.get("error")
+        result["applied"] = not result["error"]
+        result["status"] = swap_status(swap_path, fstab, state_dir)
+        return result
+    if action not in ("create", "resize"):
+        result.update(refused=True, error="swap 动作只接受 status / create / remove")
+        return result
+    try:
+        mb, label = parse_swap_size(size or "2G")
+    except ValueError as e:
+        result.update(refused=True, error=str(e))
+        return result
+    free = _disk_free("/").get("free") or 0
+    need = mb * 1024 * 1024 + 1 * 1024 ** 3
+    if free < need:
+        result.update(refused=True, error=(
+            f"磁盘剩余 {human(free)}，创建 {label} Swap 需要至少保留 1G 余量"))
+        return result
+    if status.get("exists") and not status.get("ours"):
+        result.update(refused=True, error=f"{spath} 已存在且不是 tuxmend 创建的，拒绝覆盖")
+        return result
+    result["plan"] = [f"创建 {label} swapfile {spath}（0600）",
+                      "写入 fstab 标记行", "swapon"]
+    if status.get("ours"):
+        result["plan"].insert(0, "先移除现有 tuxmend Swap 再按新大小重建")
+    if not apply:
+        result["hint"] = "dry-run，未执行。确认后加 --apply"
+        return result
+    if os.geteuid() != 0:
+        result.update(refused=True, error="需要 root：sudo tmd swap create --apply")
+        return result
+    if fstab_path.is_symlink():
+        result.update(refused=True, error=f"{fstab_path} 是符号链接，拒绝改 fstab")
+        return result
+    try:
+        state = _state_load(state_dir)
+    except ValueError as e:
+        result["error"] = str(e)
+        return result
+    if status.get("ours"):
+        _restore_tuxmend_swap(state, swap_path, fstab, apply=True)
+    if spath.exists() or spath.is_symlink():
+        result.update(refused=True, error=f"{spath} 已存在，拒绝覆盖")
+        return result
+    try:
+        code, out, err = run(
+            ["dd", "if=/dev/zero", f"of={spath}", "bs=1M", f"count={mb}",
+             "status=none"], timeout=300)
+        if code != 0:
+            result["error"] = f"创建 swapfile 失败：{(out or err)[-200:]}"
+            return result
+        os.chmod(spath, 0o600)
+        code, out, err = run(["mkswap", str(spath)], timeout=30)
+        if code != 0:
+            spath.unlink(missing_ok=True)
+            result["error"] = f"mkswap 失败：{(out or err)[-200:]}"
+            return result
+        code, out, err = run(["swapon", str(spath)], timeout=30)
+        if code != 0:
+            spath.unlink(missing_ok=True)
+            result["error"] = f"swapon 失败：{(out or err)[-200:]}"
+            return result
+        old = fstab_path.read_text(encoding="utf-8", errors="ignore") if fstab_path.exists() else ""
+        if fstab_path.exists():
+            backup_file(str(fstab_path))
+        line = f"{spath} none swap sw 0 0 {SWAP_MARKER}\n"
+        if SWAP_MARKER not in old:
+            _atomic_write(fstab_path, old + ("" if old.endswith("\n") or not old else "\n") + line,
+                          mode=0o644)
+        state["swapfile"] = {"path": str(spath), "created_by_tuxmend": True, "size": label}
+        _state_save(state, state_dir)
+        result["applied"] = True
+        result["results"].append({"step": f"创建 {spath}", "code": 0,
+                                  "output": f"{label} 0600 {SWAP_MARKER}"})
+        result["status"] = swap_status(swap_path, fstab, state_dir)
+    except OSError as e:
+        result["error"] = str(e)
+    return result
+
+
+def print_ssh_status(r):
+    if r.get("error") and not r.get("settings") and r.get("installed") is not False:
+        print(r["error"])
+        return
+    if r.get("installed") is False:
+        print(r.get("detail") or "未安装 OpenSSH 服务")
+        return
+    print(f"SSH 用户 {r.get('user')}  服务 {r.get('service')}  端口 {', '.join(map(str, r.get('ports') or []))}")
+    st = r.get("settings") or {}
+    print(f"密码登录 {st.get('passwordauthentication')}  Root {st.get('permitrootlogin')}  "
+          f"公钥 {st.get('pubkeyauthentication')}  已配公钥 {r.get('key_count')}")
+    sock = r.get("socket") or {}
+    if sock.get("unit"):
+        print(f"Socket {sock.get('unit')} enabled={sock.get('enabled')} active={sock.get('active')}")
+    for key in r.get("keys") or []:
+        print(f"  #{key['index']} {key['type']} {key['fingerprint']} {key.get('comment') or ''}")
+    for warn in r.get("risk_warnings") or []:
+        print("! " + warn)
+    if r.get("backups"):
+        print("可还原备份：" + ", ".join(b["id"] for b in r["backups"][:8]))
+
+
+def print_security_status(r):
+    f = r.get("fail2ban") or {}
+    a = r.get("auto_updates") or {}
+    n = r.get("network") or {}
+    print("fail2ban：" + (f.get("detail") or ""))
+    print("自动安全更新：" + (a.get("detail") or ""))
+    print("内核网络防护：" + ("已达标" if n.get("ok") else "未全部达标"))
+    for item in n.get("items") or []:
+        mark = "✓" if item.get("ok") else "!"
+        print(f"  [{mark}] {item['key']} 现={item.get('current')} 建议={item.get('recommended')}")
 
 def _firewall_audit_item():
     """防火墙巡检：读不到状态时标 info，避免把 unknown 当成已开启。"""
@@ -459,14 +2071,25 @@ def audit():
     items += check_sshd()
     items.append(_firewall_audit_item())
     # fail2ban
-    items.append({"item": "fail2ban", "status": "ok" if which("fail2ban-client") else "warn",
-                  "detail": "已安装" if which("fail2ban-client") else "未安装，公网 SSH 建议装"})
+    f2b = _fail2ban_status()
+    items.append({"item": "fail2ban",
+                  "status": "ok" if f2b.get("ok") else "warn",
+                  "detail": f2b.get("detail") or "未安装，公网 SSH 建议装"})
     # 自动安全更新
     auto_st = auto_update_status()
     auto = bool(auto_st.get("enabled"))
     items.append({"item": "自动安全更新", "status": "ok" if auto else "info",
                   "detail": ("已配置" if auto else
                              "未开启。可执行 tuxmend update --auto on，或在 Web 面板打开自动安全更新")})
+    net = security_status().get("network") or {}
+    if net.get("ok"):
+        items.append({"item": "内核网络安全", "status": "ok",
+                      "detail": "syncookies / rp_filter / 禁重定向与源路由已达标"})
+    else:
+        bad = [i["key"] for i in (net.get("items") or []) if not i.get("ok")]
+        items.append({"item": "内核网络安全", "status": "warn",
+                      "detail": "未达标：" + (", ".join(bad[:6]) or "读不到 sysctl")
+                      + "。可执行 sudo tmd security net --apply"})
     # 暴露端口
     try:
         port_rep = ports_report()
@@ -2486,15 +4109,26 @@ def _doctor_from_audit(a, checks):
     fw = [i for i in items if "防火墙" in i.get("item", "")]
     rest = [i for i in items if i not in ssh and i not in fw
             and not i.get("item", "").startswith("磁盘")
-            and i.get("item") not in ("待更新软件包", "systemd 失败服务", "暴露端口")]
+            and i.get("item") not in ("待更新软件包", "systemd 失败服务", "暴露端口",
+                                      "fail2ban", "自动安全更新", "内核网络安全")]
+    for special, fix in (
+        ("fail2ban", "sudo tmd security fail2ban --apply"),
+        ("自动安全更新", "sudo tmd security auto-updates --apply"),
+        ("内核网络安全", "sudo tmd security net --apply"),
+    ):
+        hit = next((i for i in items if i.get("item") == special), None)
+        if not hit:
+            continue
+        level = _norm_level(hit["status"])
+        checks.append(_check(special, level, hit["detail"],
+                             fix if level != "green" else None))
     if ssh:
         level = max((_norm_level(i["status"]) for i in ssh),
                     key=lambda lv: {"green": 0, "yellow": 1, "red": 2}[lv])
         checks.append(_check(
             "SSH 安全", level, "；".join(f"{i['item']}：{i['detail']}" for i in ssh),
-            "先确认密钥能登录，再改 /etc/ssh/sshd_config："
-            "PermitRootLogin prohibit-password、PasswordAuthentication no，"
-            "然后 sudo systemctl restart ssh（改前备份，别把自己锁外面）"
+            "sudo tmd ssh status   # 先看端口/密钥；确认密钥能登录后再 "
+            "sudo tmd ssh harden --disable-password --root prohibit-password --apply"
             if level != "green" else None))
     else:
         checks.append(_check("SSH 安全", "yellow", "未取得 SSH 巡检结果",
@@ -2515,9 +4149,9 @@ def _doctor_from_audit(a, checks):
                   if bad else "fail2ban/自动更新等其余巡检项正常")
         fix = None
         if any("fail2ban" in i["item"] for i in bad):
-            fix = "sudo apt-get install -y fail2ban && sudo systemctl enable --now fail2ban"
+            fix = "sudo tmd security fail2ban --apply"
         elif any("自动安全更新" in i["item"] for i in bad):
-            fix = "sudo tuxmend update --auto on --apply   # 或在 Web 面板打开"
+            fix = "sudo tmd security auto-updates --apply"
         elif bad:
             fix = "跑 audit 看每项详情"
         checks.append(_check("其他安全巡检", level, detail, fix))
@@ -2804,9 +4438,10 @@ def _guide_lines(item):
     if name == "SSH 安全" or (lockout and "SSH" in name):
         lines += [
             "1. 另开一个终端，确认密钥能登录：ssh -i <密钥> user@host",
-            "2. 备份：sudo cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak",
-            "3. 再改 PermitRootLogin / PasswordAuthentication，然后 sudo sshd -t",
-            "4. 确认无误后再 sudo systemctl reload ssh（或 sshd），旧会话先别断",
+            "2. 查看现状：sudo tmd ssh status",
+            "3. 预览加固：sudo tmd ssh harden --disable-password --root prohibit-password  # PermitRootLogin / PasswordAuthentication",
+            "4. 确认无误后再加 --apply；改端口时先放行云安全组，旧会话先别断",
+            "5. 出事立刻：sudo tmd ssh restore --apply",
         ]
     elif "防火墙" in name or "暴露端口" in name:
         lines += [
@@ -4310,6 +5945,9 @@ def do_optimize_restore(apply=False, sysctl_file=None, state_dir=None,
         result["plan"].append("systemctl disable --now fstrim.timer")
     if jpath.exists():
         result["plan"].append(f"删除 {jpath}（仅限 tuxmend 管理的 journald drop-in）")
+    for extra in (BBR_MODULES_FILE, NOFILE_LIMITS_FILE, NOFILE_SYSTEMD_FILE):
+        if extra.exists():
+            result["plan"].append(f"删除 {extra}（仅限 tuxmend 管理的文件）")
     swap_plan = _restore_tuxmend_swap(state, swap_path, fstab, apply=False)
     result["plan"].extend(swap_plan["plan"])
     if not result["plan"]:
@@ -4362,6 +6000,23 @@ def do_optimize_restore(apply=False, sysctl_file=None, state_dir=None,
         else:
             result["results"].append({"step": f"删 {jpath}", "code": 1,
                                       "output": "不是 tuxmend 管理的文件，拒绝删除"})
+    for extra in (BBR_MODULES_FILE, NOFILE_LIMITS_FILE, NOFILE_SYSTEMD_FILE):
+        if extra.exists() and not extra.is_symlink():
+            try:
+                ours = MANAGED_MARKER in extra.read_text(errors="ignore")
+            except OSError:
+                ours = False
+            if ours:
+                try:
+                    extra.unlink()
+                    result["results"].append({"step": f"删 {extra}", "code": 0,
+                                              "output": "已删除"})
+                except OSError as e:
+                    result["results"].append({"step": f"删 {extra}", "code": 1,
+                                              "output": str(e)})
+            else:
+                result["results"].append({"step": f"删 {extra}", "code": 1,
+                                          "output": "不是 tuxmend 管理的文件，拒绝删除"})
     swap_done = _restore_tuxmend_swap(state, swap_path, fstab, apply=True)
     result["results"].extend(swap_done["results"])
     try:
@@ -5049,12 +6704,17 @@ _WEB_ROUTES = (
     "/", "/api/session", "/api/doctor", "/api/monitor", "/api/ports", "/api/audit",
     "/api/clean", "/api/update", "/api/optimize", "/api/startup", "/api/fleet",
     "/api/logins", "/api/audit-log", "/api/notify", "/api/settings", "/api/mirror",
+    "/api/ssh/status", "/api/ssh/keys", "/api/security/status",
+    "/api/forward", "/api/swap",
 )
 _WEB_WRITE_ACTIONS = {
     "clean", "clean_docker", "update", "update_all", "optimize", "optimize_restore",
     "startup_disable", "startup_enable", "fleet_check", "fleet_add", "fleet_remove",
     "notify_save", "notify_test", "tz_set", "ntp_on", "hostname_set",
     "mirror_set", "auto_update_on", "auto_update_off", "apt_update",
+    "security_fail2ban", "security_net", "security_auto_updates",
+    "ssh_harden", "ssh_restore", "ssh_add_key", "ssh_remove_key",
+    "forward_set", "swap_create", "swap_remove",
 }
 _WEB_USER_ACTIONS = {
     "fleet_check", "fleet_add", "fleet_remove", "notify_save", "notify_test",
@@ -5176,6 +6836,12 @@ def _web_safe_actions_for_check(check):
         return "ntp_on"
     if name == "其他安全巡检" and "自动安全更新" in detail:
         return "auto_update_on" if systemd_ok else None
+    if name == "fail2ban" and level != "green":
+        return "security_fail2ban"
+    if name == "自动安全更新" and level != "green":
+        return "security_auto_updates"
+    if name == "内核网络安全" and level != "green":
+        return "security_net"
     if name == "系统优化" and level != "green":
         return "optimize"
     return None
@@ -5378,6 +7044,72 @@ def _web_preview_action(action, params=None):
                 "plain": _plain_preview("准备执行 apt-get update，只刷新索引，不安装软件包。",
                                         plan.get("plan") or [], plan.get("hint")),
                 "warning": "索引刷新前不能判断有多少安全补丁"}
+    if action == "security_fail2ban":
+        plan = security_enable_fail2ban(apply=False)
+        return {"action": action, "title": "启用 Fail2ban SSH 防爆破",
+                "plan": plan, "needs_root": True,
+                "plain": _plain_preview("准备安装并启用 fail2ban，盯住当前 SSH 端口。",
+                                        plan.get("plan") or []),
+                "warning": "不会改 SSH 端口或密码登录"}
+    if action == "security_net":
+        plan = security_harden_network(apply=False)
+        return {"action": action, "title": "内核网络防攻击",
+                "plan": plan, "needs_root": True,
+                "plain": _plain_preview("准备写入可还原的内核网络防护 sysctl。",
+                                        plan.get("plan") or []),
+                "warning": "可用 security net --restore 还原"}
+    if action == "security_auto_updates":
+        plan = security_enable_auto_updates(apply=False)
+        return {"action": action, "title": "开启自动安全补丁",
+                "plan": plan, "needs_root": True,
+                "plain": _plain_preview("准备打开定期安全更新，不会自动重启。",
+                                        plan.get("plan") or []),
+                "warning": "永不自动重启机器"}
+    if action == "ssh_harden":
+        plan = ssh_harden(
+            port=params.get("port"),
+            password_auth=params.get("password_auth"),
+            permit_root_login=params.get("permit_root_login"),
+            permit_empty_passwords=params.get("permit_empty_passwords"),
+            max_auth_tries=params.get("max_auth_tries"),
+            x11_forwarding=params.get("x11_forwarding"),
+            open_firewall=params.get("open_firewall"),
+            user=params.get("user"), force=bool(params.get("force")),
+            apply=False)
+        return {"action": action, "title": "SSH 安全加固",
+                "plan": plan, "needs_root": True,
+                "plain": _plain_preview("准备按防锁死规则加固 SSH。",
+                                        (plan.get("plan") or []) + [plan.get("error") or ""],
+                                        plan.get("reminder")),
+                "warning": plan.get("error") or plan.get("reminder")}
+    if action == "ssh_restore":
+        plan = ssh_restore(backup_id=params.get("backup"), apply=False)
+        return {"action": action, "title": "回滚上次 SSH 配置",
+                "plan": plan, "needs_root": True,
+                "plain": _plain_preview("准备还原最近一次 SSH 备份。",
+                                        plan.get("plan") or [plan.get("error") or ""]),
+                "warning": plan.get("reminder")}
+    if action == "forward_set":
+        plan = do_forward(ipv4=params.get("ipv4"), ipv6=params.get("ipv6"), apply=False)
+        return {"action": action, "title": "调整路由转发",
+                "plan": plan, "needs_root": True,
+                "plain": _plain_preview("准备改 IPv4/IPv6 转发。普通网站不需要打开。",
+                                        plan.get("plan") or []),
+                "warning": "Docker / WireGuard / Tailscale / 中转节点才常用"}
+    if action == "swap_create":
+        plan = do_swap("create", size=params.get("size") or "2G", apply=False)
+        return {"action": action, "title": "创建/重建 Swap",
+                "plan": plan, "needs_root": True,
+                "plain": _plain_preview("准备创建 tuxmend 管理的 swapfile。",
+                                        plan.get("plan") or [plan.get("error") or ""]),
+                "warning": "只动带 tuxmend 标记的 Swap"}
+    if action == "swap_remove":
+        plan = do_swap("remove", apply=False)
+        return {"action": action, "title": "移除 tuxmend Swap",
+                "plan": plan, "needs_root": True,
+                "plain": _plain_preview("准备移除 tuxmend 创建的 swapfile。",
+                                        plan.get("plan") or [plan.get("error") or ""]),
+                "warning": "不会删除系统里其他 Swap"}
     raise ValueError(f"不支持的操作：{action}")
 
 
@@ -5425,6 +7157,36 @@ def _web_apply_action(action, params=None):
         return do_auto_update(False, apply=True)
     if action == "apt_update":
         return do_apt_refresh(apply=True)
+    if action == "security_fail2ban":
+        return security_enable_fail2ban(apply=True)
+    if action == "security_net":
+        return security_harden_network(apply=True)
+    if action == "security_auto_updates":
+        return security_enable_auto_updates(apply=True)
+    if action == "ssh_harden":
+        return ssh_harden(
+            port=params.get("port"),
+            password_auth=params.get("password_auth"),
+            permit_root_login=params.get("permit_root_login"),
+            permit_empty_passwords=params.get("permit_empty_passwords"),
+            max_auth_tries=params.get("max_auth_tries"),
+            x11_forwarding=params.get("x11_forwarding"),
+            open_firewall=params.get("open_firewall"),
+            user=params.get("user"), force=bool(params.get("force")),
+            apply=True)
+    if action == "ssh_restore":
+        return ssh_restore(backup_id=params.get("backup"), apply=True)
+    if action == "ssh_add_key":
+        return ssh_key_add(params.get("pubkey"), user=params.get("user"), apply=True)
+    if action == "ssh_remove_key":
+        return ssh_key_remove(params.get("selector"), user=params.get("user"),
+                              force=bool(params.get("force")), apply=True)
+    if action == "forward_set":
+        return do_forward(ipv4=params.get("ipv4"), ipv6=params.get("ipv6"), apply=True)
+    if action == "swap_create":
+        return do_swap("create", size=params.get("size") or "2G", apply=True)
+    if action == "swap_remove":
+        return do_swap("remove", apply=True)
     raise ValueError(f"不支持的操作：{action}")
 
 
@@ -5472,6 +7234,11 @@ input,select{width:100%;padding:8px;border:1px solid var(--line);border-radius:8
 input[type=checkbox]{width:auto;padding:0;margin:0 6px 0 0;vertical-align:middle;flex:none}
 label.inline,.opt-card label{display:inline-flex;align-items:center;justify-content:flex-start;gap:6px;margin:8px 0 0;color:var(--text);width:auto}
 .opt-card{border:1px solid var(--line);border-radius:10px;padding:10px;margin:8px 0}
+textarea{width:100%;min-height:84px;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font-family:inherit}
+.pills{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
+.pill{border:1px solid var(--line);border-radius:999px;padding:4px 10px;font-size:12px}
+.ssh-opts{display:flex;flex-wrap:wrap;gap:14px;margin:8px 0}
+.ssh-opts label{display:inline-flex;align-items:center;gap:6px;margin:0;color:var(--text);width:auto}
 """
 
 _WEB_JS = r"""
@@ -5579,6 +7346,7 @@ _WEB_JS = r"""
         alert('全部系统更新需要先勾选确认：可能短暂重启服务');
         return;
       }
+      if (action === 'swap_create') params.size = formVal('swap-size') || '2G';
       preview(action, params);
     });
   });
@@ -5793,6 +7561,43 @@ _WEB_JS = r"""
         '成功 IP ' + ((d.success_ips||[]).join(', ') || '无') +
         '；暴破 ' + ((d.bruteforce||[]).map(function(x){return x.ip+'×'+x.count;}).join(', ') || '无');
     }).catch(function(){});
+    var sshUserSel = document.getElementById('ssh-user');
+    var sshUser = sshUserSel && sshUserSel.value ? sshUserSel.value : '';
+    api('/api/ssh/status' + (sshUser ? ('?user=' + encodeURIComponent(sshUser)) : '')).then(function(d){
+      renderSshStatus(d);
+    }).catch(function(){});
+    api('/api/security/status').then(function(d){
+      var f = document.getElementById('fail2ban-sum');
+      if (f) f.textContent = 'Fail2ban SSH 防爆破：' + ((d.fail2ban||{}).detail || '');
+      var a = document.getElementById('autoupdate-sum');
+      if (a) a.textContent = '自动安全补丁更新：' + ((d.auto_updates||{}).detail || '');
+      var n = document.getElementById('netsec-sum');
+      if (n) n.textContent = '内核网络防攻击 sysctl：' + (((d.network||{}).ok) ? '已达标' : '未全部达标');
+    }).catch(function(){});
+    api('/api/forward').then(function(d){
+      var box = document.getElementById('forward-sum');
+      if (box) box.textContent = d.note || '';
+      var pills = document.getElementById('forward-pills');
+      if (pills){
+        pills.textContent = '';
+        pills.appendChild(el('span', 'pill', 'IPv4 ' + (d.ipv4_on ? '开' : '关')));
+        pills.appendChild(el('span', 'pill', 'IPv6 ' + (d.ipv6_on ? '开' : '关')));
+      }
+      var v4 = document.getElementById('forward-ipv4');
+      var v6 = document.getElementById('forward-ipv6');
+      if (v4) v4.checked = !!d.ipv4_on;
+      if (v6) v6.checked = !!d.ipv6_on;
+    }).catch(function(){});
+    api('/api/swap').then(function(d){
+      var box = document.getElementById('swap-sum');
+      if (!box) return;
+      var txt = 'Swap 总量 ' + (d.total == null ? '未知' : d.total) + '，已用 ' + (d.used == null ? '未知' : d.used);
+      if (d.ours) txt += '；当前是 tuxmend 管理的 Swap';
+      if ((d.blockers||[]).length) txt += '；' + d.blockers.join('；');
+      box.textContent = txt;
+      var createBtn = document.getElementById('swap-create-btn');
+      if (createBtn) createBtn.disabled = !!(d.blockers && d.blockers.length);
+    }).catch(function(){});
     api('/api/audit-log').then(function(d){
       var items = d.items || [];
       var box = document.getElementById('audit-log');
@@ -5825,6 +7630,145 @@ _WEB_JS = r"""
       });
       box.textContent = lines.join('；') + (d.recommended ? '；推荐 ' + d.recommended : '');
     }).catch(function(e){ alert(e.message); });
+  };
+  function renderSshStatus(d){
+    var pills = document.getElementById('ssh-pills');
+    if (pills){
+      pills.textContent = '';
+      if (d.installed === false){
+        pills.appendChild(el('span', 'pill', d.detail || '未安装 OpenSSH 服务'));
+      } else {
+        var st = d.settings || {};
+        [['当前端口', (d.ports||[]).join(',') || d.port || '未知'],
+         ['密码登录', st.passwordauthentication || '未知'],
+         ['Root 登录', st.permitrootlogin || '未知'],
+         ['已配公钥数', d.key_count],
+         ['服务/Socket', (d.service||'') + ((d.socket&&d.socket.active)?' / socket':'')]].forEach(function(pair){
+          pills.appendChild(el('span', 'pill', pair[0] + ' ' + pair[1]));
+        });
+      }
+    }
+    var warn = document.getElementById('ssh-warn');
+    if (warn) warn.textContent = (d.risk_warnings||[]).join('；');
+    var port = document.getElementById('ssh-port');
+    if (port && d.port) port.value = d.port;
+    var st = d.settings || {};
+    var rootSel = document.getElementById('ssh-root');
+    if (rootSel && st.permitrootlogin){
+      var rootVal = String(st.permitrootlogin).split(/\s+/)[0];
+      if ([].some.call(rootSel.options, function(o){ return o.value === rootVal; })) rootSel.value = rootVal;
+    }
+    var tries = document.getElementById('ssh-max-tries');
+    if (tries && st.maxauthtries) tries.value = String(st.maxauthtries).split(/\s+/)[0];
+    var noEmpty = document.getElementById('ssh-no-empty');
+    if (noEmpty && st.permitemptypasswords) noEmpty.checked = String(st.permitemptypasswords).toLowerCase() !== 'yes';
+    var noX11 = document.getElementById('ssh-no-x11');
+    if (noX11 && st.x11forwarding) noX11.checked = String(st.x11forwarding).toLowerCase() !== 'yes';
+    var sel = document.getElementById('ssh-user');
+    if (sel){
+      var cur = sel.value || d.user;
+      sel.textContent = '';
+      (d.users||[]).forEach(function(u){
+        var o = document.createElement('option');
+        o.value = u.name; o.textContent = u.name;
+        if (u.name === cur) o.selected = true;
+        sel.appendChild(o);
+      });
+    }
+    var keys = d.keys || [];
+    if (!keys.length){
+      var box = document.getElementById('ssh-keys');
+      if (box) box.textContent = '当前用户还没有配置公钥';
+    } else {
+      fillList('ssh-keys', keys, function(k){
+        var div = el('div', 'row');
+        div.appendChild(el('span', null, '#' + k.index + ' ' + k.type + ' ' + (k.comment||'') + ' ' + k.fingerprint));
+        if (!readonly){
+          var b = el('button', 'btn ghost', '删除');
+          b.onclick = function(){
+            api('/api/ssh/remove-key', {method:'POST', body:{selector: String(k.index), user: formVal('ssh-user'), apply:false}}).then(function(r){
+              if (!confirm((r.plan||[]).join('\\n') + '\\n确认删除？')) return;
+              return api('/api/ssh/remove-key', {method:'POST', body:{selector: String(k.index), user: formVal('ssh-user'), apply:true}});
+            }).then(function(){ refreshAll(); }).catch(function(e){ alert(e.message); });
+          };
+          div.appendChild(b);
+        }
+        return div;
+      });
+    }
+  }
+  var sshUserSelect = document.getElementById('ssh-user');
+  if (sshUserSelect) sshUserSelect.onchange = function(){
+    var user = sshUserSelect.value;
+    api('/api/ssh/status?user=' + encodeURIComponent(user)).then(renderSshStatus).catch(function(e){ alert(e.message); });
+  };
+  function sshHardenParams(){
+    var portVal = formVal('ssh-port');
+    return {
+      port: portVal ? parseInt(portVal, 10) : null,
+      password_auth: document.getElementById('ssh-disable-password') && document.getElementById('ssh-disable-password').checked ? false : null,
+      permit_root_login: formVal('ssh-root') || null,
+      permit_empty_passwords: document.getElementById('ssh-no-empty') && document.getElementById('ssh-no-empty').checked ? false : null,
+      x11_forwarding: document.getElementById('ssh-no-x11') && document.getElementById('ssh-no-x11').checked ? false : null,
+      max_auth_tries: formVal('ssh-max-tries') ? parseInt(formVal('ssh-max-tries'), 10) : null,
+      open_firewall: !(document.getElementById('ssh-open-fw') && !document.getElementById('ssh-open-fw').checked),
+      user: formVal('ssh-user') || null
+    };
+  }
+  var sshPreview = document.getElementById('ssh-preview');
+  if (sshPreview) sshPreview.onclick = function(){
+    if (readonly) return;
+    api('/api/ssh/harden', {method:'POST', body: Object.assign({apply:false}, sshHardenParams())}).then(function(r){
+      var text = (r.plan||[]).join('\n') + (r.error ? ('\n' + r.error) : '') + (r.reminder ? ('\n' + r.reminder) : '');
+      var out = document.getElementById('ssh-preview-out');
+      if (out){ out.textContent = text; out.classList.remove('hidden'); }
+      openModal('SSH 加固预览', text, null);
+      var ok = document.getElementById('modal-ok');
+      if (ok) ok.style.display = 'none';
+    }).catch(function(e){ alert(e.message); });
+  };
+  var sshApply = document.getElementById('ssh-apply');
+  if (sshApply) sshApply.onclick = function(){
+    if (readonly) return;
+    api('/api/ssh/harden', {method:'POST', body: Object.assign({apply:false}, sshHardenParams())}).then(function(r){
+      if (r.refused || r.error){ alert(r.error || '已拒绝'); return; }
+      if (!confirm((r.plan||[]).join('\n') + '\n' + (r.reminder||'') + '\n确认应用加固？请确保另有入口。')) return;
+      return api('/api/ssh/harden', {method:'POST', body: Object.assign({apply:true}, sshHardenParams())});
+    }).then(function(){ refreshAll(); }).catch(function(e){ alert(e.message); });
+  };
+  var sshRestore = document.getElementById('ssh-restore');
+  if (sshRestore) sshRestore.onclick = function(){
+    if (readonly) return;
+    api('/api/ssh/restore', {method:'POST', body:{apply:false}}).then(function(r){
+      if (r.refused || r.error){ alert(r.error || '没有可回滚备份'); return; }
+      if (!confirm((r.plan||[]).join('\n') + '\n确认回滚？')) return;
+      return api('/api/ssh/restore', {method:'POST', body:{apply:true}});
+    }).then(function(){ refreshAll(); }).catch(function(e){ alert(e.message); });
+  };
+  var sshAdd = document.getElementById('ssh-add-key');
+  if (sshAdd) sshAdd.onclick = function(){
+    if (readonly) return;
+    var key = formVal('ssh-pubkey');
+    api('/api/ssh/add-key', {method:'POST', body:{pubkey:key, user: formVal('ssh-user'), apply:false}}).then(function(r){
+      if (r.error){ alert(r.error); return; }
+      if (!confirm((r.plan||[]).join('\n') + '\n确认添加公钥？')) return;
+      return api('/api/ssh/add-key', {method:'POST', body:{pubkey:key, user: formVal('ssh-user'), apply:true}});
+    }).then(function(){ refreshAll(); }).catch(function(e){ alert(e.message); });
+  };
+  var fwdBtn = document.getElementById('forward-apply');
+  if (fwdBtn) fwdBtn.onclick = function(){
+    preview('forward_set', {
+      ipv4: document.getElementById('forward-ipv4').checked ? 'on' : 'off',
+      ipv6: document.getElementById('forward-ipv6').checked ? 'on' : 'off'
+    });
+  };
+  var netRestore = document.getElementById('netsec-restore');
+  if (netRestore) netRestore.onclick = function(){
+    if (readonly) return;
+    api('/api/security/net', {method:'POST', body:{apply:false, restore:true}}).then(function(r){
+      if (!confirm((r.plan||[]).join('\n') + '\n确认还原内核网络防护？')) return;
+      return api('/api/security/net', {method:'POST', body:{apply:true, restore:true}});
+    }).then(function(){ refreshAll(); }).catch(function(e){ alert(e.message); });
   };
   refreshAll();
 })();
@@ -5953,6 +7897,28 @@ def _web_render_home(doc, mon, ports, session=None):
 <p class="ops"><button class="btn" data-action="optimize" type="button">预览并应用所选</button>
 <button class="btn ghost" data-action="optimize_restore" type="button">预览并全部还原</button></p>
 </div>
+<div class="subcard" data-section="forward">
+<h3>路由转发 / IP Forwarding — Docker、WireGuard、Tailscale、中转节点常用</h3>
+<p id="forward-sum" class="muted"></p>
+<div class="pills" id="forward-pills"></div>
+<p class="ops"><label class="inline"><input id="forward-ipv4" type="checkbox"> IPv4 转发</label>
+<label class="inline"><input id="forward-ipv6" type="checkbox"> IPv6 转发</label></p>
+<p class="ops"><button class="btn" id="forward-apply" type="button">预览并应用转发开关</button></p>
+<p class="muted">普通网站/数据库不要打开。只有当路由、VPN 或容器需要转发时再开。</p>
+</div>
+<div class="subcard" data-section="swap">
+<h3>Swap 管理</h3>
+<p id="swap-sum" class="muted"></p>
+<label>大小</label>
+<select id="swap-size">
+<option value="1G">1G</option>
+<option value="2G" selected>2G</option>
+<option value="4G">4G</option>
+<option value="8G">8G</option>
+</select>
+<p class="ops"><button class="btn" id="swap-create-btn" data-action="swap_create" type="button">创建/重建 Swap</button>
+<button class="btn ghost" data-action="swap_remove" type="button">移除 tuxmend Swap</button></p>
+</div>
 <div class="subcard" data-section="startup">
 <h3>开机自启管理</h3>
 <p id="startup-note" class="muted"></p>
@@ -5981,10 +7947,50 @@ def _web_render_home(doc, mon, ports, session=None):
 <h3>登录与 SSH 暴破检测</h3>
 <p id="login-sum" class="muted"></p>
 </div>
-<div class="subcard" data-section="ssh-guide">
-<h3>SSH 防锁死加固引导</h3>
-<p class="muted">SSH 密码登录关闭、防火墙重置不会在网页里一键执行，请按下面命令手动确认。</p>
-<code>先确认密钥能登录，再改 /etc/ssh/sshd_config：PermitRootLogin prohibit-password、PasswordAuthentication no，然后 sudo sshd -t &amp;&amp; sudo systemctl reload ssh</code>
+<div class="subcard" data-section="ssh-harden">
+<h3>SSH 安全加固</h3>
+<div class="pills" id="ssh-pills"></div>
+<p id="ssh-warn" class="muted"></p>
+<label for="ssh-port">SSH 端口</label>
+<input id="ssh-port" type="number" min="22" max="65535">
+<div class="ssh-opts">
+<label for="ssh-disable-password"><input id="ssh-disable-password" type="checkbox"> 关闭密码登录</label>
+<label for="ssh-no-empty"><input id="ssh-no-empty" type="checkbox" checked> 禁空密码</label>
+<label for="ssh-no-x11"><input id="ssh-no-x11" type="checkbox" checked> 禁 X11 转发</label>
+<label for="ssh-open-fw"><input id="ssh-open-fw" type="checkbox" checked> 自动放行新端口</label>
+</div>
+<label for="ssh-root">Root 登录策略</label>
+<select id="ssh-root">
+<option value="prohibit-password">prohibit-password</option>
+<option value="no">no</option>
+<option value="yes">yes</option>
+</select>
+<label for="ssh-max-tries">最大重试次数</label>
+<input id="ssh-max-tries" type="number" min="1" max="10" value="3">
+<p class="muted">关闭密码登录前必须已有公钥。改端口后请同步云安全组，并另开新会话验证。防火墙重置仍只给命令，不在网页一键执行。</p>
+<p class="ops"><button class="btn ghost" id="ssh-preview" type="button">预览变更（Dry-Run）</button>
+<button class="btn" id="ssh-apply" type="button">确认应用加固</button>
+<button class="btn ghost" id="ssh-restore" type="button">一键回滚上次 SSH 配置</button></p>
+<pre id="ssh-preview-out" class="hidden"></pre>
+</div>
+<div class="subcard" data-section="ssh-keys">
+<h3>SSH 公钥管理</h3>
+<label for="ssh-user">目标用户</label>
+<select id="ssh-user"></select>
+<div id="ssh-keys"></div>
+<label for="ssh-pubkey">粘贴公钥</label>
+<textarea id="ssh-pubkey" placeholder="ssh-ed25519 AAAA... comment"></textarea>
+<p class="ops"><button class="btn" id="ssh-add-key" type="button">添加公钥</button></p>
+</div>
+<div class="subcard" data-section="common-security">
+<h3>常见安全防护</h3>
+<p id="fail2ban-sum" class="muted"></p>
+<p class="ops"><button class="btn" data-action="security_fail2ban" type="button">一键安装启用 Fail2ban</button></p>
+<p id="autoupdate-sum" class="muted"></p>
+<p class="ops"><button class="btn" data-action="security_auto_updates" type="button">一键启用自动安全补丁</button></p>
+<p id="netsec-sum" class="muted"></p>
+<p class="ops"><button class="btn" data-action="security_net" type="button">一键加固内核网络</button>
+<button class="btn ghost" id="netsec-restore" type="button">一键还原内核网络</button></p>
 </div>
 </section>
 <section class="card hidden" data-panel="ops">
@@ -6019,7 +8025,7 @@ def _web_render_home(doc, mon, ports, session=None):
 <div id="audit-log"></div>
 </div>
 </section>
-<p class="muted">内存已用 {esc(mem_pct if mem_pct is not None else "未知")}%。SSH 加固和防火墙重置只提供可复制命令，避免锁死。</p>
+<p class="muted">内存已用 {esc(mem_pct if mem_pct is not None else "未知")}%。SSH 加固带防锁死检查，改完请另开新会话验证；防火墙重置仍只提供可复制命令。</p>
 </div>
 <div id="modal"><div class="dialog">
 <h2 id="modal-title">确认计划</h2>
@@ -6220,6 +8226,24 @@ class _TuxmendWebHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, mirror_test() if do_test else
                                 {"family": detect_mirror_family(),
                                  "mirrors": list(MIRROR_NAMES)})
+            elif path == "/api/ssh/status":
+                user = (query.get("user") or [None])[0]
+                self._send_json(200, ssh_status(user=user))
+            elif path == "/api/ssh/keys":
+                user = (query.get("user") or [None])[0]
+                st = ssh_status(user=user)
+                self._send_json(200, {"user": st.get("user"), "keys": st.get("keys") or [],
+                                      "permissions": st.get("permissions")})
+            elif path == "/api/security/status":
+                self._send_json(200, security_status())
+            elif path == "/api/forward":
+                self._send_json(200, forward_status())
+            elif path == "/api/swap":
+                self._send_json(200, swap_status())
+            elif path.startswith("/api/ssh/") or path.startswith("/api/security/"):
+                self._send_json(405, {"error": "method_not_allowed",
+                                      "detail": "写操作请用 POST"},
+                                extra_headers={"Allow": "POST"})
             else:
                 self._send_json(404, {"error": "not_found", "routes": list(_WEB_ROUTES)})
         except Exception:  # noqa: BLE001
@@ -6247,6 +8271,53 @@ class _TuxmendWebHandler(http.server.BaseHTTPRequestHandler):
             return
         try:
             body = self._read_json()
+            if parsed.path in (
+                "/api/ssh/add-key", "/api/ssh/remove-key", "/api/ssh/harden",
+                "/api/ssh/restore", "/api/security/net", "/api/security/fail2ban",
+                "/api/security/auto-updates", "/api/forward", "/api/swap",
+            ):
+                apply = bool(body.get("apply"))
+                if apply and os.geteuid() != 0:
+                    self._send_json(403, {"error": "need_root",
+                                          "detail": "写操作需要 root：请用 sudo tuxmend web 重新打开面板"})
+                    return
+                if parsed.path == "/api/ssh/add-key":
+                    result = ssh_key_add(body.get("pubkey"), user=body.get("user"), apply=apply)
+                elif parsed.path == "/api/ssh/remove-key":
+                    result = ssh_key_remove(body.get("selector"), user=body.get("user"),
+                                            force=bool(body.get("force")), apply=apply)
+                elif parsed.path == "/api/ssh/harden":
+                    result = ssh_harden(
+                        port=body.get("port"),
+                        password_auth=body.get("password_auth"),
+                        permit_root_login=body.get("permit_root_login"),
+                        pubkey_auth=body.get("pubkey_auth"),
+                        permit_empty_passwords=body.get("permit_empty_passwords"),
+                        max_auth_tries=body.get("max_auth_tries"),
+                        x11_forwarding=body.get("x11_forwarding"),
+                        login_grace_time=body.get("login_grace_time"),
+                        open_firewall=body.get("open_firewall"),
+                        user=body.get("user"), force=bool(body.get("force")),
+                        apply=apply)
+                elif parsed.path == "/api/ssh/restore":
+                    result = ssh_restore(backup_id=body.get("backup"), apply=apply)
+                elif parsed.path == "/api/security/net":
+                    result = security_harden_network(apply=apply, restore=bool(body.get("restore")))
+                elif parsed.path == "/api/security/fail2ban":
+                    result = security_enable_fail2ban(apply=apply)
+                elif parsed.path == "/api/security/auto-updates":
+                    result = security_enable_auto_updates(apply=apply)
+                elif parsed.path == "/api/forward":
+                    result = do_forward(ipv4=body.get("ipv4"), ipv6=body.get("ipv6"), apply=apply)
+                else:
+                    result = do_swap(body.get("action") or "status", size=body.get("size"),
+                                     apply=apply)
+                append_audit_log(parsed.path, "apply" if apply else "preview",
+                                 not result.get("error"), result.get("error") or "ok")
+                if apply:
+                    self.server.tuxmend_doctor_cache = {"expires": 0.0, "data": None}
+                self._send_json(200, result)
+                return
             if parsed.path == "/api/preview":
                 action = body.get("action")
                 params = body.get("params") if isinstance(body.get("params"), dict) else {}
@@ -6394,14 +8465,25 @@ MANAGED_MARKER = "# Managed by tuxmend"
 # optimize 允许改的 sysctl 白名单（key -> 目标值），不接受用户输入
 OPTIMIZE_SYSCTL = {
     "vm.swappiness": "10",
-    "net.core.somaxconn": "1024",
+    "net.core.somaxconn": "65535",
+    "net.core.netdev_max_backlog": "16384",
+    "net.ipv4.tcp_max_syn_backlog": "8192",
+    "net.ipv4.ip_local_port_range": "1024 65535",
+    "net.ipv4.tcp_tw_reuse": "1",
     "net.ipv4.tcp_congestion_control": "bbr",
     "net.core.default_qdisc": "fq",
     "fs.file-max": "1048576",
     "net.ipv4.tcp_fastopen": "3",
 }
 OPTIMIZE_IDS = ("swappiness", "somaxconn", "bbr", "fstrim",
-                "journald", "filemax", "swap")
+                "journald", "filemax", "nofile", "swap")
+CONN_SYSCTL_IDS = (
+    "net.core.somaxconn",
+    "net.core.netdev_max_backlog",
+    "net.ipv4.tcp_max_syn_backlog",
+    "net.ipv4.ip_local_port_range",
+    "net.ipv4.tcp_tw_reuse",
+)
 
 
 def _systemd_running():
@@ -6568,19 +8650,50 @@ def optimize_report(journald_file=None, swap_path=None, fstab=None, state_dir=No
             "sysctl:vm.swappiness", item_id="swappiness",
             plain="内存紧张时少用硬盘当内存，减少卡顿。适合 VPS/服务器。")
 
-    somax = _read_sysctl("net.core.somaxconn")
-    if somax is None:
-        add("net.core.somaxconn", None, "1024", "info", "读不到，跳过",
-            item_id="somaxconn")
-    elif somax.isdigit() and int(somax) >= 1024:
-        add("net.core.somaxconn", somax, "已达标，保持原值不变", "ok",
-            "连接队列已达标，保持原值不变",
+    conn_now = {k: _read_sysctl(k) for k in CONN_SYSCTL_IDS}
+    conn_need = []
+    conn_ok = True
+    somax = conn_now.get("net.core.somaxconn")
+    if all(v is None for v in conn_now.values()):
+        add("最大连接数", None, "somaxconn=65535", "info", "读不到，跳过",
             item_id="somaxconn")
     else:
-        add("net.core.somaxconn", somax, "1024", "suggest",
-            "突发连接多时小队列会丢连接，调到 1024",
-            "sysctl:net.core.somaxconn", item_id="somaxconn",
-            plain="网站突然很多人访问时，少丢连接。适合有网站或接口的机器。")
+        for key, want in ((k, OPTIMIZE_SYSCTL[k]) for k in CONN_SYSCTL_IDS):
+            cur = conn_now.get(key)
+            if cur is None:
+                continue
+            if key == "net.ipv4.ip_local_port_range":
+                parts = cur.split()
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    if int(parts[0]) > 1024 or int(parts[1]) < 65535:
+                        conn_need.append(key)
+                        conn_ok = False
+                else:
+                    conn_need.append(key)
+                    conn_ok = False
+            elif key == "net.ipv4.tcp_tw_reuse":
+                if cur != "1":
+                    conn_need.append(key)
+                    conn_ok = False
+            elif cur.isdigit() and want.isdigit():
+                if int(cur) < int(want):
+                    conn_need.append(key)
+                    conn_ok = False
+            elif cur != want:
+                conn_need.append(key)
+                conn_ok = False
+        current_txt = "；".join(f"{k.split('.')[-1]}={conn_now.get(k)}" for k in CONN_SYSCTL_IDS)
+        if conn_ok:
+            add("最大连接数", current_txt, "已达标，保持原值不变", "ok",
+                "连接队列/端口范围已达标，高于目标的现有值保持不变",
+                item_id="somaxconn")
+        else:
+            add("最大连接数", current_txt, "somaxconn=65535 backlog=16384 syn=8192",
+                "suggest",
+                "只上调低于目标的项：somaxconn 65535、netdev_max_backlog 16384、"
+                "tcp_max_syn_backlog 8192、ip_local_port_range 1024 65535、tcp_tw_reuse 1",
+                "sysctl:net.core.somaxconn", item_id="somaxconn",
+                plain="高并发时少丢连接、端口更够用。已高于目标的值不会被调低。")
 
     cc = _read_sysctl("net.ipv4.tcp_congestion_control")
     avail = (_read_sysctl("net.ipv4.tcp_available_congestion_control") or "").split()
@@ -6593,9 +8706,14 @@ def optimize_report(journald_file=None, swap_path=None, fstab=None, state_dir=No
             "内核支持 BBR，弱网/跨洋链路吞吐更好；同时 qdisc 设 fq",
             "sysctl:net.ipv4.tcp_congestion_control", item_id="bbr",
             plain="弱网或跨洋访问时下载更稳更快。内核支持才会改。")
+    elif _bbr_module_loadable():
+        add("TCP 拥塞控制", cc, "bbr", "suggest",
+            "内核尚未加载 tcp_bbr，apply 时会自动 modprobe 并写入 modules-load.d",
+            "sysctl:net.ipv4.tcp_congestion_control", item_id="bbr",
+            plain="弱网或跨洋访问时下载更稳更快。会自动加载 tcp_bbr 模块。")
     else:
         add("TCP 拥塞控制", cc, "bbr", "info",
-            "内核未加载 tcp_bbr 模块，不自动加载；想用先 modprobe tcp_bbr 再跑 optimize",
+            "内核无法加载 tcp_bbr 模块，跳过 BBR",
             item_id="bbr")
 
     if not _systemd_running():
@@ -6669,6 +8787,32 @@ def optimize_report(journald_file=None, swap_path=None, fstab=None, state_dir=No
             "sysctl:fs.file-max", item_id="filemax",
             plain="网站或数据库同时连接多时更不容易报“打开文件过多”。可还原。")
 
+    limits_ok = False
+    systemd_nofile_ok = not _systemd_running()
+    try:
+        if NOFILE_LIMITS_FILE.is_file() and not NOFILE_LIMITS_FILE.is_symlink():
+            txt = NOFILE_LIMITS_FILE.read_text(errors="ignore")
+            limits_ok = MANAGED_MARKER in txt and "1048576" in txt
+    except OSError:
+        limits_ok = False
+    if _systemd_running():
+        try:
+            if NOFILE_SYSTEMD_FILE.is_file() and not NOFILE_SYSTEMD_FILE.is_symlink():
+                txt = NOFILE_SYSTEMD_FILE.read_text(errors="ignore")
+                systemd_nofile_ok = MANAGED_MARKER in txt and "DefaultLimitNOFILE=1048576" in txt
+        except OSError:
+            systemd_nofile_ok = False
+    if limits_ok and systemd_nofile_ok:
+        add("进程打开文件上限 nofile", "1048576", "已达标，保持原值不变", "ok",
+            "limits.d 与 systemd DefaultLimitNOFILE 已放到 1048576",
+            item_id="nofile")
+    else:
+        add("进程打开文件上限 nofile",
+            "未放到 1048576", "1048576", "suggest",
+            "写入 limits.d 与 systemd system.conf.d，让服务真正继承更高 nofile",
+            "nofile", item_id="nofile",
+            plain="数据库、反向代理、面板同时开很多文件时更不容易报错。可还原。")
+
     mem = mem_info()
     total = mem.get("total") or 0
     swapinfo = _tuxmend_swap_info(swap_path, fstab, state_dir)
@@ -6692,8 +8836,9 @@ def optimize_report(journald_file=None, swap_path=None, fstab=None, state_dir=No
             "swap", item_id="swap",
             plain="内存很小又没有应急空间时，避免程序突然被系统杀掉。")
     else:
-        add("小内存 Swap 保护", human(total) if total else "未知", "无需", "info",
-            "内存大于 2G 或读不到内存，不主动建 Swap", item_id="swap")
+        add("Swap 管理", human(total) if total else "未知", "按需手动创建", "info",
+            "内存大于 2G 不自动建 Swap；需要时用 tmd swap create --size 2G --apply",
+            item_id="swap")
 
     add("日志/缓存占用", None, None, "info",
         "不在 optimize 里删东西；看占用跑 disk，清缓存跑 clean（dry-run 先看）")
@@ -6764,10 +8909,68 @@ def do_optimize(apply=False, sysctl_file=None, state_dir=None, only=None,
                 fo = _read_sysctl("net.ipv4.tcp_fastopen")
                 if not (fo and fo.isdigit() and int(fo) >= 3):
                     sysctl_todo["net.ipv4.tcp_fastopen"] = OPTIMIZE_SYSCTL["net.ipv4.tcp_fastopen"]
+            elif key == "net.core.somaxconn":
+                for ck in CONN_SYSCTL_IDS:
+                    cur = _read_sysctl(ck)
+                    want = OPTIMIZE_SYSCTL[ck]
+                    if cur is None:
+                        continue
+                    raise_it = False
+                    if ck == "net.ipv4.ip_local_port_range":
+                        parts = cur.split()
+                        raise_it = not (len(parts) == 2 and parts[0].isdigit()
+                                        and parts[1].isdigit()
+                                        and int(parts[0]) <= 1024
+                                        and int(parts[1]) >= 65535)
+                    elif ck == "net.ipv4.tcp_tw_reuse":
+                        raise_it = cur != "1"
+                    elif cur.isdigit() and want.isdigit():
+                        raise_it = int(cur) < int(want)
+                    else:
+                        raise_it = cur != want
+                    if raise_it:
+                        sysctl_todo[ck] = want
             else:
                 sysctl_todo[key] = OPTIMIZE_SYSCTL[key]
             if key == "net.ipv4.tcp_congestion_control":
                 sysctl_todo["net.core.default_qdisc"] = "fq"
+    bbr_needed = any(i.get("id") == "bbr" for i in todo)
+    if bbr_needed:
+        avail_now = (_read_sysctl("net.ipv4.tcp_available_congestion_control") or "").split()
+        if "bbr" not in avail_now:
+            if not _bbr_module_loadable():
+                result["error"] = "内核无法加载 tcp_bbr，已跳过 BBR"
+                todo = [i for i in todo if i.get("id") != "bbr"]
+                sysctl_todo.pop("net.ipv4.tcp_congestion_control", None)
+                sysctl_todo.pop("net.core.default_qdisc", None)
+                bbr_needed = False
+            else:
+                code, out, err = run(["modprobe", "tcp_bbr"], timeout=15)
+                result["results"].append({"step": "modprobe tcp_bbr", "code": code,
+                                          "output": (out or err)[-200:] or "已加载"})
+                if code != 0:
+                    result["error"] = "modprobe tcp_bbr 失败"
+                    return result
+        if bbr_needed:
+            try:
+                BBR_MODULES_FILE.parent.mkdir(parents=True, exist_ok=True)
+                if BBR_MODULES_FILE.exists() and BBR_MODULES_FILE.is_symlink():
+                    result["error"] = f"{BBR_MODULES_FILE} 是符号链接，拒绝写入"
+                    return result
+                if (not BBR_MODULES_FILE.exists()
+                        or MANAGED_MARKER in BBR_MODULES_FILE.read_text(errors="ignore")):
+                    _atomic_write(BBR_MODULES_FILE,
+                                  MANAGED_MARKER + "\ntcp_bbr\n", mode=0o644)
+                    state["bbr_modules_written"] = True
+                    result["results"].append({"step": f"写 {BBR_MODULES_FILE}",
+                                              "code": 0, "output": "tcp_bbr"})
+                else:
+                    result["results"].append({"step": f"写 {BBR_MODULES_FILE}",
+                                              "code": 1,
+                                              "output": "已存在且不是 tuxmend 管理的，未覆盖"})
+            except OSError as e:
+                result["error"] = f"写 BBR 模块文件失败：{e}"
+                return result
     if sysctl_todo:
         _target = Path(sysctl_file or SYSCTL_FILE)
         if _target.is_symlink():
@@ -6892,6 +9095,37 @@ def do_optimize(apply=False, sysctl_file=None, state_dir=None, only=None,
             except OSError as e:
                 result["error"] = f"写 journald 配置失败：{e}"
                 return result
+        if item.get("action") == "nofile":
+            limits_text = (MANAGED_MARKER + " nofile\n"
+                           "* soft nofile 1048576\n"
+                           "* hard nofile 1048576\n"
+                           "root soft nofile 1048576\n"
+                           "root hard nofile 1048576\n")
+            systemd_text = (MANAGED_MARKER + " nofile\n"
+                            "[Manager]\nDefaultLimitNOFILE=1048576\n")
+            try:
+                for path, text in ((NOFILE_LIMITS_FILE, limits_text),
+                                   (NOFILE_SYSTEMD_FILE, systemd_text)):
+                    if path == NOFILE_SYSTEMD_FILE and not _systemd_running():
+                        continue
+                    if path.is_symlink():
+                        result["error"] = f"{path} 是符号链接，拒绝写入"
+                        return result
+                    if path.exists() and MANAGED_MARKER not in path.read_text(errors="ignore"):
+                        result["error"] = f"{path} 已存在且不是 tuxmend 管理的，拒绝覆盖"
+                        return result
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if path.exists():
+                        backup_file(str(path))
+                    _atomic_write(path, text, mode=0o644)
+                    result["results"].append({"step": f"写 {path}", "code": 0,
+                                              "output": "nofile 1048576"})
+                state["nofile_written_by_tuxmend"] = True
+                if _systemd_running():
+                    run(["systemctl", "daemon-reexec"], timeout=30)
+            except OSError as e:
+                result["error"] = f"写 nofile 配置失败：{e}"
+                return result
         if item.get("action") == "swap":
             blockers = _swap_blockers()
             if blockers:
@@ -6905,11 +9139,15 @@ def do_optimize(apply=False, sysctl_file=None, state_dir=None, only=None,
             if fstab_path.is_symlink():
                 result["error"] = f"{fstab_path} 是符号链接，拒绝改 fstab"
                 return result
-            size = swap_size or item.get("recommended") or "1G"
-            if size not in ("1G", "2G"):
-                result["error"] = "swap 大小只接受 1G 或 2G"
+            try:
+                count, size = parse_swap_size(swap_size or item.get("recommended") or "1G")
+            except ValueError as e:
+                result["error"] = str(e)
                 return result
-            count = 1024 if size == "1G" else 2048
+            free = _disk_free("/").get("free") or 0
+            if free < count * 1024 * 1024 + 1 * 1024 ** 3:
+                result["error"] = "磁盘剩余不足，创建 Swap 需要至少保留 1G 余量"
+                return result
             try:
                 code, out, err = run(
                     ["dd", "if=/dev/zero", f"of={spath}", "bs=1M",
@@ -7356,6 +9594,24 @@ def uninstall_plan(keep_config=False, home=None, binary=None, unit_dir=None,
     entries.append({"path": str(journald_file), "label": "optimize 的 journald 日志上限 drop-in",
                     "exists": journald_file.exists(), "needs_root": True,
                     "kind": "journald", "ours": journald_ours})
+    for extra, label in (
+        (SECURITY_SYSCTL_FILE, "内核网络安全 sysctl"),
+        (FORWARD_SYSCTL_FILE, "IP 转发 sysctl"),
+        (BBR_MODULES_FILE, "BBR 模块开机加载"),
+        (NOFILE_LIMITS_FILE, "nofile limits.d"),
+        (NOFILE_SYSTEMD_FILE, "systemd DefaultLimitNOFILE"),
+        (FAIL2BAN_JAIL_FILE, "fail2ban sshd 监狱"),
+        (SSH_SOCKET_DROPIN, "ssh.socket 端口 drop-in"),
+    ):
+        ours = False
+        try:
+            ours = (extra.exists() and not extra.is_symlink()
+                    and MANAGED_MARKER in extra.read_text(errors="ignore"))
+        except OSError:
+            ours = False
+        entries.append({"path": str(extra), "label": label,
+                        "exists": extra.exists(), "needs_root": True,
+                        "kind": "managed", "ours": ours})
     entries.append({"path": str(state_dir), "label": "状态目录（原值记录、面板 token、审计日志等）",
                     "exists": state_dir.exists(), "needs_root": True,
                     "kind": "state"})
@@ -7402,7 +9658,10 @@ def uninstall_plan(keep_config=False, home=None, binary=None, unit_dir=None,
 
 
 def do_uninstall(apply=False, keep_config=False, **paths):
-    plan = uninstall_plan(keep_config=keep_config, **paths)
+    plan_paths = {k: v for k, v in paths.items()
+                  if k in ("home", "binary", "unit_dir", "sysctl_file",
+                           "state_dir", "log_file")}
+    plan = uninstall_plan(keep_config=keep_config, **plan_paths)
     result = {"plan": plan, "applied": False, "results": [], "error": None}
     if not apply:
         return result
@@ -7430,7 +9689,7 @@ def do_uninstall(apply=False, keep_config=False, **paths):
         if is_root:
             for key, value in sorted(originals.items()):
                 if key in OPTIMIZE_SYSCTL and value is not None and \
-                        re.fullmatch(r"[A-Za-z0-9_.-]+", str(value)):
+                        re.fullmatch(r"[A-Za-z0-9_.\s-]+", str(value)):
                     code, out, err = run(["sysctl", "-w", f"{key}={value}"])
                     result["results"].append(
                         {"step": f"还原 sysctl {key}={value}", "code": code,
@@ -7459,6 +9718,31 @@ def do_uninstall(apply=False, keep_config=False, **paths):
                 return result
         else:
             skipped.append("tuxmend swapfile 清理（需 sudo）")
+    if is_root:
+        sec = security_harden_network(
+            apply=True, restore=True,
+            sysctl_file=paths.get("security_sysctl_file"),
+            state_file=paths.get("security_state_file"))
+        if sec.get("applied") or sec.get("refused"):
+            result["results"].append({
+                "step": "还原内核网络安全 sysctl",
+                "code": 0 if not sec.get("error") else 1,
+                "output": sec.get("error") or "已还原"})
+        fwd_state = Path(paths.get("forward_state_file") or FORWARD_SYSCTL_STATE)
+        if fwd_state.is_file():
+            try:
+                originals = json.loads(fwd_state.read_text(encoding="utf-8")).get("originals") or {}
+            except (OSError, ValueError):
+                originals = {}
+            for key, value in originals.items():
+                if value is None:
+                    continue
+                code, out, err = run(["sysctl", "-w", f"{key}={value}"])
+                result["results"].append(
+                    {"step": f"还原转发 {key}={value}", "code": code,
+                     "output": (out or err)[-200:]})
+    elif SECURITY_SYSCTL_FILE.exists() or FORWARD_SYSCTL_FILE.exists():
+        skipped.append("内核网络/转发运行时还原（需 sudo）")
     # 恢复失败就停在这里：保留状态/程序/持久化文件，修好后可幂等重试
     restore_failed = [r for r in result["results"]
                       if r["code"] != 0 and r["step"].startswith(("还原", "停用"))]
@@ -7468,7 +9752,7 @@ def do_uninstall(apply=False, keep_config=False, **paths):
                            + ("；".join(skipped)))
         return result
     # 3) 文件/目录（binary 最后删，免得删了自己还没干完活）
-    order = {"sysctl": 0, "journald": 0, "state": 1, "file": 2, "config": 3,
+    order = {"sysctl": 0, "journald": 0, "managed": 0, "state": 1, "file": 2, "config": 3,
              "alias": 4, "binary": 5}
     expected_bins = [Path(paths["binary"])] if paths.get("binary") else [Path("/usr/local/bin/tuxmend")]
     expected_bins.append(Path("/usr/local/bin/tuxmend"))
@@ -7477,7 +9761,11 @@ def do_uninstall(apply=False, keep_config=False, **paths):
         p = Path(e["path"])
         if not e["exists"]:
             continue
-        if e["kind"] in ("binary", "sysctl", "journald", "alias") and not e.get("ours"):
+        if not (p.exists() or p.is_symlink()):
+            result["results"].append({"step": f"删 {p}", "code": 0,
+                                      "output": "还原时已删除"})
+            continue
+        if e["kind"] in ("binary", "sysctl", "journald", "managed", "alias") and not e.get("ours"):
             result["results"].append(
                 {"step": f"删 {p}", "code": 1,
                  "output": "不是 tuxmend 管理的文件，拒绝删除"})
@@ -7508,6 +9796,9 @@ def do_uninstall(apply=False, keep_config=False, **paths):
                 p.unlink()
             result["results"].append({"step": f"删 {p}", "code": 0,
                                       "output": "已删除"})
+        except FileNotFoundError:
+            result["results"].append({"step": f"删 {p}", "code": 0,
+                                      "output": "还原时已删除"})
         except OSError as exc:
             result["results"].append({"step": f"删 {p}", "code": 1,
                                       "output": str(exc)})
@@ -7610,6 +9901,10 @@ def main(argv=None):
                             ("tz", "查看/设置时区与 NTP"),
                             ("hostname", "查看/修改主机名"),
                             ("service", "systemd 服务（可选：面板常驻+每日体检）"),
+                            ("ssh", "SSH 状态、公钥与防锁死加固（默认只出计划）"),
+                            ("security", "fail2ban / 自动安全更新 / 内核网络防护"),
+                            ("forward", "IPv4/IPv6 路由转发开关（默认不开启）"),
+                            ("swap", "查看或创建/移除 tuxmend Swap"),
                             ("uninstall", "完整卸载（默认只出计划）")):
         p = sub.add_parser(name, help=help_text, allow_abbrev=False)
         p.add_argument("--json", action="store_true", help="JSON 输出")
@@ -7652,9 +9947,10 @@ def main(argv=None):
         if name == "optimize":
             p.add_argument("--restore", action="store_true", help="还原 optimize 记录的原值")
             p.add_argument("--only", default=None,
-                           help="只处理这些项，逗号分隔：swappiness,somaxconn,bbr,fstrim,journald,filemax,swap")
+                           help="只处理这些项，逗号分隔：swappiness,somaxconn,bbr,fstrim,journald,filemax,nofile,swap")
             p.add_argument("--list", action="store_true", help="列出可优化项")
-            p.add_argument("--swap-size", choices=("1G", "2G"), default=None)
+            p.add_argument("--swap-size", default=None,
+                           help="创建 Swap 的大小，如 512M/1G/2G/4G/8G")
         if name == "mirror":
             p.add_argument("action", nargs="?", default="test",
                            choices=("test", "set", "status"))
@@ -7688,6 +9984,42 @@ def main(argv=None):
         if name == "uninstall":
             p.add_argument("--keep-config", action="store_true",
                            help="保留 ~/.config/tuxmend（fleet 配置）")
+        if name == "ssh":
+            p.add_argument("ssh_action", nargs="?", default="status",
+                           choices=("status", "keys", "add-key", "remove-key",
+                                    "harden", "restore"))
+            p.add_argument("ssh_target", nargs="?", default=None,
+                           help="add-key 的公钥，或 remove-key 的编号/指纹")
+            p.add_argument("--user", default=None, help="目标用户，默认 SUDO_USER 或 root")
+            p.add_argument("--apply", action="store_true", help="真正执行（默认 dry-run）")
+            p.add_argument("--force", action="store_true", help="跳过防锁死保护，需自行承担风险")
+            p.add_argument("--port", type=int, default=None)
+            p.add_argument("--disable-password", action="store_true")
+            p.add_argument("--enable-password", action="store_true")
+            p.add_argument("--root", dest="permit_root", default=None,
+                           choices=("prohibit-password", "no", "yes"))
+            p.add_argument("--max-tries", type=int, default=None)
+            p.add_argument("--no-x11", action="store_true")
+            p.add_argument("--no-empty-passwords", action="store_true")
+            p.add_argument("--grace-time", type=int, default=None)
+            p.add_argument("--no-firewall", action="store_true")
+            p.add_argument("--backup", default=None, help="restore 时指定备份 ID")
+        if name == "security":
+            p.add_argument("security_action", nargs="?", default="status",
+                           choices=("status", "net", "fail2ban", "auto-updates"))
+            p.add_argument("--apply", action="store_true", help="真正执行（默认 dry-run）")
+            p.add_argument("--restore", action="store_true", help="还原内核网络防护")
+        if name == "forward":
+            p.add_argument("forward_action", nargs="?", default="status",
+                           choices=("status",))
+            p.add_argument("--ipv4", choices=("on", "off"), default=None)
+            p.add_argument("--ipv6", choices=("on", "off"), default=None)
+            p.add_argument("--apply", action="store_true", help="真正执行（默认 dry-run）")
+        if name == "swap":
+            p.add_argument("swap_action", nargs="?", default="status",
+                           choices=("status", "create", "remove"))
+            p.add_argument("--size", default="2G", help="512M/1G/2G/4G/8G 或自定义如 3G")
+            p.add_argument("--apply", action="store_true", help="真正执行（默认 dry-run）")
     args = parser.parse_args(argv)
 
     if args.cmd == "monitor":
@@ -7986,6 +10318,122 @@ def main(argv=None):
                 print(f"[{res['step']}] exit={res['code']} {res['output']}")
         if args.apply and (r.get("error") or not r.get("applied")):
             return 1
+    elif args.cmd == "ssh":
+        action = args.ssh_action or "status"
+        try:
+            if action in ("status", "keys"):
+                r = ssh_status(user=args.user)
+                if action == "keys":
+                    r = {"user": r.get("user"), "keys": r.get("keys") or [],
+                         "permissions": r.get("permissions"), "error": r.get("error")}
+            elif action == "add-key":
+                if not args.ssh_target:
+                    print("add-key 需要公钥字符串")
+                    return 2
+                r = ssh_key_add(args.ssh_target, user=args.user, apply=args.apply)
+            elif action == "remove-key":
+                if not args.ssh_target:
+                    print("remove-key 需要编号或指纹")
+                    return 2
+                r = ssh_key_remove(args.ssh_target, user=args.user, force=args.force,
+                                   apply=args.apply)
+            elif action == "harden":
+                pwd = None
+                if args.disable_password:
+                    pwd = False
+                elif args.enable_password:
+                    pwd = True
+                r = ssh_harden(
+                    port=args.port, password_auth=pwd,
+                    permit_root_login=args.permit_root,
+                    permit_empty_passwords=False if args.no_empty_passwords else None,
+                    max_auth_tries=args.max_tries,
+                    x11_forwarding=False if args.no_x11 else None,
+                    login_grace_time=args.grace_time,
+                    open_firewall=False if args.no_firewall else None,
+                    user=args.user, force=args.force, apply=args.apply)
+            else:
+                r = ssh_restore(backup_id=args.backup, apply=args.apply)
+        except ValueError as e:
+            print(e)
+            return 2
+        if args.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+        elif action in ("status", "keys"):
+            if action == "keys":
+                for key in r.get("keys") or []:
+                    print(f"#{key['index']} {key['type']} {key['fingerprint']} {key.get('comment') or ''}")
+            else:
+                print_ssh_status(r)
+        else:
+            for line in r.get("plan") or []:
+                print("计划：" + str(line))
+            if r.get("reminder"):
+                print(r["reminder"])
+            if r.get("error"):
+                print(r["error"])
+            elif r.get("hint"):
+                print(r["hint"])
+            for res in r.get("results") or []:
+                print(f"[{res.get('step')}] exit={res.get('code')} {res.get('output')}")
+        return 1 if r.get("error") or r.get("refused") else 0
+    elif args.cmd == "security":
+        action = args.security_action or "status"
+        if action == "status":
+            r = security_status()
+            if args.json:
+                print(json.dumps(r, ensure_ascii=False, indent=2))
+            else:
+                print_security_status(r)
+            return 0
+        if action == "net":
+            r = security_harden_network(apply=args.apply, restore=args.restore)
+        elif action == "fail2ban":
+            r = security_enable_fail2ban(apply=args.apply)
+        else:
+            r = security_enable_auto_updates(apply=args.apply)
+        if args.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+        else:
+            for line in r.get("plan") or []:
+                print("计划：" + str(line))
+            if r.get("error"):
+                print(r["error"])
+            elif r.get("hint"):
+                print(r["hint"])
+        return 1 if r.get("error") or r.get("refused") else 0
+    elif args.cmd == "forward":
+        r = do_forward(ipv4=args.ipv4, ipv6=args.ipv6, apply=args.apply)
+        if args.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+        else:
+            st = r.get("status") or r
+            print(f"IPv4 转发 {st.get('ipv4')}  IPv6 转发 {st.get('ipv6')}")
+            print(st.get("note") or "")
+            for line in r.get("plan") or []:
+                print("计划：" + str(line))
+            if r.get("error"):
+                print(r["error"])
+            elif r.get("hint"):
+                print(r["hint"])
+        return 1 if r.get("error") or r.get("refused") else 0
+    elif args.cmd == "swap":
+        r = do_swap(args.swap_action or "status", size=args.size, apply=args.apply)
+        if args.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+        else:
+            st = r.get("status") or {}
+            print(f"Swap 总量 {human(st.get('total') or 0)}  已用 {human(st.get('used') or 0)}  "
+                  f"tuxmend管理={st.get('ours')}")
+            if st.get("blockers") and not r.get("error"):
+                print("；".join(st["blockers"]))
+            for line in r.get("plan") or []:
+                print("计划：" + str(line))
+            if r.get("error"):
+                print(r["error"])
+            elif r.get("hint"):
+                print(r["hint"])
+        return 1 if r.get("error") or r.get("refused") else 0
     return 0
 
 

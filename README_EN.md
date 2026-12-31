@@ -7,7 +7,7 @@
     <a href="#security-design"><img src="https://img.shields.io/badge/dependencies-stdlib%20only-2ea44f" alt="Zero Dependencies" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" /></a>
     <a href="#supported-platforms"><img src="https://img.shields.io/badge/distros-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Arch-orange" alt="Distros" /></a>
-    <a href="https://github.com/vplkos/tuxmend"><img src="https://img.shields.io/badge/version-v0.6.1-informational" alt="v0.6.1" /></a>
+    <a href="https://github.com/vplkos/tuxmend"><img src="https://img.shields.io/badge/version-v0.7.0-informational" alt="v0.7.0" /></a>
   </p>
   <p><a href="README.md">Simplified Chinese</a> · English</p>
   <p>
@@ -30,7 +30,7 @@ tuxmend is a single-file Python 3 tool for inspecting a Linux server, naming the
 | Dry-run and two-step confirmation | Commands that change the system print a plan unless you pass `--apply`. The web panel previews first, then asks you to confirm. |
 | Interactive terminal repair | `sudo tuxmend doctor -i` or `sudo tuxmend fix` walks remaining findings one by one. You can skip items. Each successful change refreshes the live score. |
 | Five-category web panel | `tuxmend web` binds to `127.0.0.1:8765` by default and groups work into Overview, Maintenance, Performance, Security, and Ops. |
-| Lockout guards | SSH password login is never disabled automatically. Host firewalls are enabled only after the detected SSH ports are allowed. If those ports cannot be confirmed, the firewall step is refused. |
+| Lockout guards | SSH hardening stays in dry-run until you apply it, and password login cannot be turned off unless a public key is already present. Host firewalls are enabled only after the detected SSH ports are allowed. |
 
 ## Visual Showcase
 
@@ -75,7 +75,7 @@ python3 linux_guardian.py doctor
 sudo install -m 755 linux_guardian.py /usr/local/bin/tuxmend
 ```
 
-The installer honors `TUXMEND_REF` (default `main`; pin a tag or commit such as `v0.6.1`), `TUXMEND_INSTALL_DIR`, and an optional `TUXMEND_SHA256`. When a root install lands in `/usr/local/bin` or `/usr/bin` and systemd is running, an interactive session asks whether to add the optional systemd service (default no). Scripted installs can pass `--with-service` / `--no-service`, or `TUXMEND_SERVICE=yes` / `TUXMEND_SERVICE=no`.
+The installer honors `TUXMEND_REF` (default `main`; pin a tag or commit such as `v0.7.0`), `TUXMEND_INSTALL_DIR`, and an optional `TUXMEND_SHA256`. When a root install lands in `/usr/local/bin` or `/usr/bin` and systemd is running, an interactive session asks whether to add the optional systemd service (default no). Scripted installs can pass `--with-service` / `--no-service`, or `TUXMEND_SERVICE=yes` / `TUXMEND_SERVICE=no`.
 
 Then follow these three steps:
 
@@ -147,7 +147,11 @@ Commands that change the system stay in dry-run mode until you add `--apply`. Re
 | `fleet` | Check machines you own over SSH keys | `list` / `add` / `remove` / `check`, `--name` `--host` `--user` `--port` `--identity` `--config`; `--json` for `list` / `add` / `check` |
 | `ports` | Inspect local listeners; optionally scan a host you own | `--scan` `--ports` `--i-own-it` `--json` |
 | `sg` | Cloud security-group walkthrough. Without `--port`, prints general rules only | `--provider` `--port` `--proto` `--source` `--json` |
-| `optimize` | Reversible tuning that you can apply item by item; `--restore` puts saved values back | `--apply` `--restore` `--only` `--list` `--swap-size` `--json` |
+| `optimize` | Reversible tuning for high-concurrency queues, BBR, nofile, journald, and related items; `--restore` puts saved values back | `--apply` `--restore` `--only` `--list` `--swap-size` `--json` |
+| `ssh` | SSH status, public-key management, lockout-safe hardening, and rollback | `status` / `keys` / `add-key` / `remove-key` / `harden` / `restore`, `--apply` `--force` `--json` |
+| `security` | Fail2ban, automatic security updates, and kernel network hardening | `status` / `net` / `fail2ban` / `auto-updates`, `--apply` `--restore` `--json` |
+| `forward` | IPv4/IPv6 forwarding toggle. Off by default | `status`, `--ipv4 on/off` `--ipv6 on/off` `--apply` `--json` |
+| `swap` | Show or create/remove a tuxmend-managed swapfile | `status` / `create` / `remove`, `--size` `--apply` `--json` |
 | `mirror` | Speed-test and switch the distro main mirror (official / TUNA / USTC / Aliyun / Tencent). Failed refresh rolls back | `test` / `status` / `set`, `--apply` `--json` |
 | `tz` | Show or set the timezone and toggle NTP | `set` / `ntp`, `--apply` `--json` |
 | `hostname` | Show or change the hostname after RFC 1123 checks | `set`, `--apply` `--json` |
@@ -260,21 +264,45 @@ sudo tuxmend optimize --only swappiness,journald --apply
 sudo tuxmend optimize --restore --apply
 ```
 
-There are seven reversible items:
+There are eight reversible items:
 
 1. `swappiness`: set `vm.swappiness` to `10`.
-2. `somaxconn`: set `net.core.somaxconn` to `1024`, or leave it alone if it is already high enough.
-3. `bbr`: enable BBR + `fq` when the kernel already supports it.
+2. `somaxconn`: raise connection queues and the local port range to high-concurrency targets, without lowering values that are already higher.
+3. `bbr`: enable BBR + `fq`. If `tcp_bbr` is not loaded yet, tuxmend probes `modprobe -n tcp_bbr` and loads it on `--apply`, then persists `/etc/modules-load.d/tuxmend-bbr.conf`.
 4. `fstrim`: enable `fstrim.timer`. Skipped when systemd is not running.
 5. `journald`: write `/etc/systemd/journald.conf.d/99-tuxmend.conf` with `SystemMaxUse=200M`. Skipped when systemd is not running.
 6. `filemax`: raise `fs.file-max` and `net.ipv4.tcp_fastopen` when they are below the target.
-7. `swap`: when memory is 2G or less and swap is missing, offer a marked 1G/2G swapfile with mode `0600`. Pass `--swap-size 1G` or `--swap-size 2G` to choose the size.
+7. `nofile`: raise the per-process open-file limit to `1048576` in limits.d and, when systemd is present, `DefaultLimitNOFILE`.
+8. `swap`: when memory is 2G or less and swap is missing, offer a marked swapfile with mode `0600`. Larger machines can create swap with `tmd swap create`.
 
 - `--list` shows every item, `--only swappiness,journald` applies a subset, and `--restore` puts saved values back.
 - Original values are stored in `/var/lib/tuxmend/state.json`. Persistence goes to `/etc/sysctl.d/99-tuxmend.conf`.
 - An existing file that is not managed by tuxmend, or a symlink, is not overwritten.
 - OpenVZ, LXC, Docker, and filesystems such as Btrfs refuse swapfile creation with a clear reason. Restore and uninstall remove only the marked swapfile that tuxmend created.
 - CPU governors, transparent huge pages, fstab, and broad kernel tuning are left alone.
+
+#### `swap`
+
+```bash
+tuxmend swap
+tuxmend swap status
+sudo tuxmend swap create --size 2G --apply
+sudo tuxmend swap remove --apply
+```
+
+- Accepts `512M`, `1G`, `2G`, `4G`, `8G`, or another valid size. Creation requires free disk of at least the swap size plus 1G.
+- Only creates or removes a file marked `# tuxmend-swap`. Containers and filesystems such as Btrfs or ZFS are refused with a reason.
+- The Performance panel has a Swap card with usage, a size dropdown, create/rebuild, and remove.
+
+#### `forward`
+
+```bash
+tuxmend forward
+sudo tuxmend forward --ipv4 on --ipv6 off --apply
+```
+
+- Shows or toggles `net.ipv4.ip_forward` and `net.ipv6.conf.all.forwarding`, persisted in `/etc/sysctl.d/99-tuxmend-forward.conf`.
+- Generic `optimize --apply` never turns forwarding on. Docker, WireGuard, Tailscale, and relay hosts are the usual cases.
 
 #### `tz` / `hostname`
 
@@ -354,6 +382,35 @@ tuxmend sg --provider aws --port 22 --source 1.2.3.4
 - `--proto` defaults to `tcp`. For SSH, an omitted `--source` becomes a placeholder for your public IP with a `/32` suffix.
 - tuxmend does not call cloud APIs or change security-group rules.
 
+#### `ssh`
+
+```bash
+tuxmend ssh
+tuxmend ssh keys --user ubuntu
+sudo tuxmend ssh add-key "ssh-ed25519 AAAA... comment" --user ubuntu --apply
+sudo tuxmend ssh harden --disable-password --root prohibit-password --apply
+sudo tmd ssh harden --port 2222 --disable-password --apply
+sudo tuxmend ssh restore --apply
+```
+
+- `status` shows the effective port, password/root login, keys, socket state, and risk warnings.
+- Public keys are checked for type and base64 blob, de-duplicated by type plus blob, and permissions are corrected to `~/.ssh` `0700` and `authorized_keys` `0600`.
+- Hardening stays in dry-run until `--apply`. Disabling password login requires an existing key. `PermitRootLogin no` requires a non-root sudo user. `--force` skips those guards at your own risk.
+- Changes follow OpenSSH first-match-wins, including Ubuntu `ssh.socket`. A port change opens the new firewall port first. A failed `sshd -t` rolls back automatically. Open a new session afterwards and update the cloud security group.
+
+#### `security`
+
+```bash
+tuxmend security
+sudo tuxmend security net --apply
+sudo tuxmend security net --restore --apply
+sudo tuxmend security fail2ban --apply
+sudo tuxmend security auto-updates --apply
+```
+
+- Reports Fail2ban, automatic security updates, and kernel network settings such as syncookies, rp_filter, and disabled ICMP redirects or source routing.
+- Kernel settings go to `/etc/sysctl.d/99-tuxmend-security.conf` and can be restored.
+
 ### Ops
 
 #### `web`
@@ -374,7 +431,7 @@ tuxmend web --show-token
 - Every POST write checks same-origin Host/Origin and a CSRF token, so a malicious page in the local browser cannot trigger actions.
 - `--readonly` restores view-only mode: write APIs return 405 and action buttons are hidden.
 - A non-root session can preview plans; applying changes requires `sudo tuxmend web`.
-- Disabling SSH password login and resetting the firewall stay copy-paste guidance only. The panel will not lock you out with one click.
+- The Security tab can preview and apply SSH hardening, key management, Fail2ban, automatic updates, and kernel network settings. Password-login changes still go through the lockout guards. Firewall resets stay copy-paste guidance.
 - Panel writes are appended to a local audit log that the UI can display.
 - Without systemd the panel can still be started by hand. Timezone, NTP, and startup-service actions that need systemd are hidden or reported as unavailable.
 
@@ -430,7 +487,7 @@ sudo tuxmend uninstall --apply
 sudo tuxmend uninstall --apply --keep-config
 ```
 
-- Removes managed systemd units, the optimize sysctl file after restoring runtime values, `/etc/systemd/journald.conf.d/99-tuxmend.conf`, fstrim if tuxmend enabled it, the marked swapfile that tuxmend created, `/usr/local/bin/tuxmend`, the `/usr/local/bin/tmd` alias when it is a symlink to that binary, `~/.config/tuxmend` (including the original sudo user), `/var/lib/tuxmend`, and the log file.
+- Removes managed systemd units, the optimize sysctl file after restoring runtime values, `/etc/systemd/journald.conf.d/99-tuxmend.conf`, `99-tuxmend-security.conf`, `99-tuxmend-forward.conf`, `tuxmend-bbr.conf`, `99-tuxmend-nofile.conf`, fstrim if tuxmend enabled it, the marked swapfile that tuxmend created, `/usr/local/bin/tuxmend`, the `/usr/local/bin/tmd` alias when it is a symlink to that binary, `~/.config/tuxmend` (including the original sudo user), `/var/lib/tuxmend`, and the log file.
 - Leaves timestamped `.bak-*` files, packages installed by `init`, firewall/DNS/timezone changes, the git checkout, and other users' config directories.
 - Refuses to delete a binary without the tuxmend marker, or a unit/file that tuxmend does not manage. A regular file or unrelated symlink at `/usr/local/bin/tmd` is left in place.
 - `--keep-config` keeps `~/.config/tuxmend`.
@@ -444,7 +501,7 @@ These are the operating defaults.
 
 - **Dry-run by default.** System-changing commands print a plan unless you pass `--apply`. Panel writes need two-step confirmation.
 - **Atomic writes and timestamped backups.** `sshd_config`, `resolv.conf`, mirror files, and optimize drop-ins are copied aside as `.bak-YYYYMMDDHHMMSS` before edits. Critical files are written through a same-directory temporary file and then replaced.
-- **SSH and firewall lockout guards.** Password login is never turned off automatically. ufw/firewalld is enabled only after the detected SSH ports are allowed. If those ports cannot be confirmed, the firewall step is refused. Keep a cloud console or VNC session anyway.
+- **SSH and firewall lockout guards.** SSH hardening stays in dry-run until you apply it. Password login is not disabled unless a public key is already present, and a failed `sshd -t` rolls back. ufw/firewalld is enabled only after the detected SSH ports are allowed. If those ports cannot be confirmed, the firewall step is refused. Keep a cloud console or VNC session anyway.
 - **Local panel.** `web` binds to `127.0.0.1:8765` by default and always requires a token. Every POST write checks same-origin Host/Origin and a CSRF token. Pass `--readonly` for a view-only panel.
 - **Update policy.** The default installs security updates only. A full upgrade needs `--all`. Updates never reboot the box.
 - **Data stays on the machine.** Reports, dashboard data, and `fleet` inventory are local. `fleet` uses your own SSH keys to reach your own hosts.
@@ -473,7 +530,7 @@ A sync without a full upgrade can brick a rolling release. `update --apply` refu
 Most of it does. Core checks, `clean`, `update`, `mirror`, `dns`, `disk`, `ports`, and `web` still run. Features that need systemd detect the environment and skip or refuse cleanly: `service` cannot install units, `startup` cannot list boot services, `tz set` / `tz ntp` need `timedatectl`, `update --auto` on dnf/yum needs a systemd timer, and `optimize` skips `fstrim.timer` and the journald size cap. This is common in containers and some WSL setups.
 
 **Can this lock me out of SSH?**  
-Password login is not disabled for you. ufw/firewalld is enabled only after the detected SSH ports are allowed; if those ports cannot be confirmed, the firewall step is refused. Keep a cloud console or VNC session anyway.
+Plain `init` and `doctor` do not turn password login off for you. `tmd ssh harden --apply` refuses to disable passwords until a key works, and a failed check rolls back. ufw/firewalld is enabled only after the detected SSH ports are allowed. Keep a cloud console or VNC session anyway.
 
 **Why is `tuxmend` not found after a user install?**  
 A non-root install writes `~/.local/bin/tuxmend`. If that directory is not on `PATH`, add it using the hint printed at the end of the installer.

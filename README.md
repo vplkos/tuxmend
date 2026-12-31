@@ -7,7 +7,7 @@
     <a href="#安全设计"><img src="https://img.shields.io/badge/dependencies-stdlib%20only-2ea44f" alt="Zero Dependencies" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" /></a>
     <a href="#支持平台"><img src="https://img.shields.io/badge/distros-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Arch-orange" alt="Distros" /></a>
-    <a href="https://github.com/vplkos/tuxmend"><img src="https://img.shields.io/badge/version-v0.6.1-informational" alt="v0.6.1" /></a>
+    <a href="https://github.com/vplkos/tuxmend"><img src="https://img.shields.io/badge/version-v0.7.0-informational" alt="v0.7.0" /></a>
   </p>
   <p>简体中文 · <a href="README_EN.md">English</a></p>
   <p>
@@ -30,7 +30,7 @@ tuxmend 是一个单文件 Python 3 工具，用来体检 Linux 服务器、给�
 | 默认 Dry-Run 与两步确认 | 会改系统的命令不加 `--apply` 只出计划。Web 面板先预览，再二次确认执行。 |
 | 交互式终端修复 | `sudo tuxmend doctor -i` 或 `sudo tuxmend fix` 按编号逐项处理，可跳过，修完立刻刷新状态。 |
 | 五分类 Web 控制面板 | `tuxmend web` 默认监听 `127.0.0.1:8765`，按体检与概览 / 系统维护 / 性能与基础 / 安全防护 / 运维扩展组织操作。 |
-| 防锁死安全边界 | 不自动关闭 SSH 密码登录。启用防火墙前必须先放行探测到的 SSH 端口；探测不到就拒绝启用。 |
+| 防锁死安全边界 | SSH 加固默认 dry-run，关密码登录前必须已有公钥；启用防火墙前必须先放行探测到的 SSH 端口。 |
 
 ## 界面预览
 
@@ -75,7 +75,7 @@ python3 linux_guardian.py doctor
 sudo install -m 755 linux_guardian.py /usr/local/bin/tuxmend
 ```
 
-安装脚本支持 `TUXMEND_REF`（默认 `main`，可钉到 `v0.6.1` 这类 tag 或 commit）、`TUXMEND_INSTALL_DIR` 和可选的 `TUXMEND_SHA256`。以 root 装到 `/usr/local/bin` 或 `/usr/bin` 且本机在跑 systemd 时，交互安装会询问是否顺便装上 systemd 常驻服务（默认否）。脚本安装可用 `--with-service` / `--no-service`，或 `TUXMEND_SERVICE=yes` / `TUXMEND_SERVICE=no`。
+安装脚本支持 `TUXMEND_REF`（默认 `main`，可钉到 `v0.7.0` 这类 tag 或 commit）、`TUXMEND_INSTALL_DIR` 和可选的 `TUXMEND_SHA256`。以 root 装到 `/usr/local/bin` 或 `/usr/bin` 且本机在跑 systemd 时，交互安装会询问是否顺便装上 systemd 常驻服务（默认否）。脚本安装可用 `--with-service` / `--no-service`，或 `TUXMEND_SERVICE=yes` / `TUXMEND_SERVICE=no`。
 
 装好后按这三步走：
 
@@ -147,7 +147,11 @@ sudo tmd uninstall --apply --keep-config
 | `fleet` | 用 SSH 密钥批量巡检你自己的多台机器 | `list`/`add`/`remove`/`check`，`--name` `--host` `--user` `--port` `--identity` `--config`；`list`/`add`/`check` 可用 `--json` |
 | `ports` | 本机监听端口巡检；可选扫描自己机器的开放端口 | `--scan` `--ports` `--i-own-it` `--json` |
 | `sg` | 云安全组引导；不带 `--port` 时只打印通用原则 | `--provider` `--port` `--proto` `--source` `--json` |
-| `optimize` | 可逆系统优化，可逐项选择；`--restore` 还原 | `--apply` `--restore` `--only` `--list` `--swap-size` `--json` |
+| `optimize` | 可逆系统优化：高并发连接、BBR、nofile、journald 等；`--restore` 还原 | `--apply` `--restore` `--only` `--list` `--swap-size` `--json` |
+| `ssh` | SSH 状态、公钥管理、防锁死加固与一键回滚 | `status`/`keys`/`add-key`/`remove-key`/`harden`/`restore`，`--apply` `--force` `--json` |
+| `security` | Fail2ban、自动安全更新、内核网络防护 | `status`/`net`/`fail2ban`/`auto-updates`，`--apply` `--restore` `--json` |
+| `forward` | IPv4/IPv6 路由转发开关，默认不开启 | `status`，`--ipv4 on/off` `--ipv6 on/off` `--apply` `--json` |
+| `swap` | 查看或创建/移除 tuxmend 管理的 Swap | `status`/`create`/`remove`，`--size` `--apply` `--json` |
 | `mirror` | 测速并切换发行版主源（官方 / 清华 / 中科大 / 阿里云 / 腾讯云），失败自动回滚 | `test`/`status`/`set`，`--apply` `--json` |
 | `tz` | 查看/设置时区，开关 NTP 校时 | `set`/`ntp`，`--apply` `--json` |
 | `hostname` | 查看/修改主机名（RFC 1123 校验） | `set`，`--apply` `--json` |
@@ -258,15 +262,44 @@ sudo tuxmend optimize --only swappiness,journald --apply
 sudo tuxmend optimize --restore --apply
 ```
 
-可逐项选择的优化有这 7 项：
+- 高并发连接：只上调低于目标的值，`somaxconn=65535`、`netdev_max_backlog=16384`、`tcp_max_syn_backlog=8192`、`ip_local_port_range=1024 65535`、`tcp_tw_reuse=1`。已高于目标的现有值保持不变。
+- BBR：若内核尚未加载 `tcp_bbr`，会先 `modprobe -n tcp_bbr` 探测；`--apply` 时自动 `modprobe tcp_bbr`，并写入 `/etc/modules-load.d/tuxmend-bbr.conf`。`--restore` 会删掉这份托管文件。
+- nofile：写入 `/etc/security/limits.d/99-tuxmend-nofile.conf`，有 systemd 时再写 `/etc/systemd/system.conf.d/99-tuxmend-nofile.conf`。
+- Swap 自动建议仍只针对内存 ≤2G 的机器。任意内存都可用 `tmd swap create --size 2G --apply` 手动创建。
+
+#### `swap`
+
+```bash
+tuxmend swap
+tuxmend swap status
+sudo tuxmend swap create --size 2G --apply
+sudo tuxmend swap remove --apply
+```
+
+- 支持 `512M` / `1G` / `2G` / `4G` / `8G` 或自定义大小。创建前检查剩余磁盘至少为 Swap 大小 + 1G。
+- 只创建/删除带 `# tuxmend-swap` 标记的文件。容器、btrfs/zfs 等环境会拒绝并说明原因。
+- 面板「性能与基础」有 Swap 卡片，可看用量、选大小、创建或移除。
+
+#### `forward`
+
+```bash
+tuxmend forward
+sudo tuxmend forward --ipv4 on --ipv6 off --apply
+```
+
+- 查看或开关 `net.ipv4.ip_forward` 与 `net.ipv6.conf.all.forwarding`，持久化到 `/etc/sysctl.d/99-tuxmend-forward.conf`。
+- **不会**在普通 `optimize --apply` 里自动打开。Docker、WireGuard、Tailscale、中转节点才常用。
+
+可逐项选择的优化有这 8 项：
 
 1. `swappiness`：把 `vm.swappiness` 调到 `10`。
-2. `somaxconn`：把 `net.core.somaxconn` 调到 `1024`（已达标则保持原值）。
-3. `bbr`：内核已支持时开启 BBR + `fq`。
+2. `somaxconn`：把连接队列和端口范围上调到高并发目标（已高于目标则保持原值）。
+3. `bbr`：开启 BBR + `fq`；模块未加载时会尝试自动 `modprobe tcp_bbr`。
 4. `fstrim`：启用 `fstrim.timer`。没有 systemd 时跳过。
 5. `journald`：写入 `/etc/systemd/journald.conf.d/99-tuxmend.conf`，把日志上限设为 `SystemMaxUse=200M`。没有 systemd 时跳过。
 6. `filemax`：按需调整 `fs.file-max` 与 `net.ipv4.tcp_fastopen`。
-7. `swap`：内存不超过 2G 且没有 Swap 时，建议创建带 `# tuxmend-swap` 标记的 1G/2G swapfile（权限 `0600`）。可用 `--swap-size 1G` 或 `--swap-size 2G` 指定大小。
+7. `nofile`：把进程打开文件上限放到 `1048576`。
+8. `swap`：内存不超过 2G 且没有 Swap 时，建议创建带 `# tuxmend-swap` 标记的 swapfile（权限 `0600`）。更大内存请用 `tmd swap create`。
 
 - `--list` 查看各项，`--only swappiness,journald` 只做指定项，`--restore` 一键还原。
 - 改前把原值记进 `/var/lib/tuxmend/state.json`，持久化写 `/etc/sysctl.d/99-tuxmend.conf`。
@@ -352,6 +385,35 @@ tuxmend sg --provider tencent --port 22 --source 1.2.3.4
 - `--proto` 默认 `tcp`。SSH 不填 `--source` 时用来源占位 `<你的公网IP>/32`，并提醒不要对全网放行。
 - 只做引导，不登录云账号、不代改规则。
 
+#### `ssh`
+
+```bash
+tuxmend ssh
+tuxmend ssh keys --user ubuntu
+sudo tuxmend ssh add-key "ssh-ed25519 AAAA... comment" --user ubuntu --apply
+sudo tuxmend ssh harden --disable-password --root prohibit-password --apply
+sudo tmd ssh harden --port 2222 --disable-password --apply
+sudo tuxmend ssh restore --apply
+```
+
+- `status` 显示生效端口、密码/Root 登录、公钥、socket 状态和风险提示。
+- 公钥会校验类型和 base64 blob，按类型+blob 去重，并校正 `~/.ssh` 0700、`authorized_keys` 0600。
+- 加固默认 dry-run。关密码登录前必须已有公钥；`PermitRootLogin no` 前必须已有可 sudo 的非 root 用户。可用 `--force` 跳过，但风险自负。
+- 按 OpenSSH first-match-wins 写入托管块，并处理 Ubuntu `ssh.socket`。改端口前先放行新端口。`sshd -t` 失败会自动回滚。改完请另开新会话，并同步云安全组。
+
+#### `security`
+
+```bash
+tuxmend security
+sudo tuxmend security net --apply
+sudo tuxmend security net --restore --apply
+sudo tuxmend security fail2ban --apply
+sudo tuxmend security auto-updates --apply
+```
+
+- 查看 Fail2ban、自动安全更新和内核网络防护（syncookies、rp_filter、禁 ICMP 重定向/源路由）。
+- 内核防护写入 `/etc/sysctl.d/99-tuxmend-security.conf`，可 `--restore`。
+
 ### 运维扩展
 
 #### `web`
@@ -372,7 +434,7 @@ tuxmend web --show-token
 - 所有 POST 写接口都校验同源 Origin/Host 和 CSRF token。
 - `--readonly` 退回纯只读：写接口 405，页面隐藏操作按钮。
 - 非 root 可以预览，真正执行会提示改用 `sudo tuxmend web`。
-- SSH 关闭密码登录、防火墙重置等防锁死动作只给可复制命令，网页里不能一键执行。
+- 「安全防护」可预览并应用 SSH 加固、公钥管理、Fail2ban、自动安全更新和内核网络防护；关密码登录仍受防锁死检查。防火墙重置仍只给可复制命令。
 - 面板写操作会记到本机审计日志，页面可看最近记录。
 - 没有 systemd 时面板仍可手动启动；时区、NTP、自启服务这类依赖 systemd 的按钮会隐藏或提示不可用。
 
@@ -428,7 +490,7 @@ sudo tuxmend uninstall --apply
 sudo tuxmend uninstall --apply --keep-config
 ```
 
-- 删：systemd 单元（先停用）、optimize 的 sysctl 文件并还原运行时原值、`/etc/systemd/journald.conf.d/99-tuxmend.conf`、停用 optimize 打开的 fstrim、tuxmend 创建且带 `# tuxmend-swap` 标记的 swapfile、`/usr/local/bin/tuxmend`、指向它的 `/usr/local/bin/tmd` 简写链接、`~/.config/tuxmend`（含 sudo 原用户那份）、`/var/lib/tuxmend`、日志。
+- 删：systemd 单元（先停用）、optimize 的 sysctl 文件并还原运行时原值、`/etc/systemd/journald.conf.d/99-tuxmend.conf`、`99-tuxmend-security.conf`、`99-tuxmend-forward.conf`、`tuxmend-bbr.conf`、`99-tuxmend-nofile.conf`、停用 optimize 打开的 fstrim、tuxmend 创建且带 `# tuxmend-swap` 标记的 swapfile、`/usr/local/bin/tuxmend`、指向它的 `/usr/local/bin/tmd` 简写链接、`~/.config/tuxmend`（含 sudo 原用户那份）、`/var/lib/tuxmend`、日志。
 - 不动：`.bak-*` 备份、init 装的软件包、防火墙/DNS/时区等已生效改动、git clone 的源码目录、其他用户的配置。
 - 二进制里没有 tuxmend 标记、或单元/文件不是 tuxmend 管理的，拒绝删。`/usr/local/bin/tmd` 若是普通文件或指向其他程序的链接，同样留下。
 - `--keep-config` 保留 `~/.config/tuxmend`。
@@ -442,7 +504,7 @@ tuxmend 按下面这些默认边界工作。完整范围见本节后半的声明
 
 - **默认 dry-run。** 会改系统的命令先打印计划，确认后再加 `--apply`。Web 面板写操作必须两步确认。
 - **原子写入与时间戳备份。** 改 `sshd_config`、`resolv.conf`、软件源和 optimize 持久化文件前，会留下 `.bak-YYYYMMDDHHMMSS` 备份；关键文件用同目录临时文件再替换写入。
-- **SSH / 防火墙防锁死。** SSH 密码登录不会被自动关掉。启用 ufw/firewalld 前必须先放行探测到的 SSH 端口；探测不到就拒绝启用。即便如此，仍请保留云厂商控制台或 VNC。
+- **SSH / 防火墙防锁死。** SSH 加固默认 dry-run；关闭密码登录前必须已有公钥，且失败会自动回滚。启用 ufw/firewalld 前必须先放行探测到的 SSH 端口；探测不到就拒绝启用。即便如此，仍请保留云厂商控制台或 VNC。
 - **本机面板。** `web` 默认绑定 `127.0.0.1:8765`，始终校验 token。所有 POST 写接口检查同源 Origin/Host 和 CSRF token。需要纯只读时加 `--readonly`。
 - **更新策略。** 默认只装安全更新；全部更新需显式 `--all`。永不自动重启。
 - **数据留在本机。** 巡检结果、面板数据和 `fleet` 清单只存在本机。`fleet` 只用你自己的 SSH 密钥连接你自己的机器。
@@ -471,7 +533,7 @@ tuxmend 按下面这些默认边界工作。完整范围见本节后半的声明
 大部分功能可用。核心体检，以及 `clean`、`update`、`mirror`、`dns`、`disk`、`ports`、`web`，在没有 systemd 的环境里也能跑。依赖 systemd 的功能会检测环境并跳过或明确拒绝：`service` 装不了单元，`startup` 列不出开机服务，`tz set` / `tz ntp` 需要 `timedatectl`，`update --auto` 在 dnf/yum 上需要 systemd timer，`optimize` 会跳过 `fstrim.timer` 和 journald 上限。容器或 WSL 里常见这种情况。
 
 **会不会把我锁在门外？**  
-SSH 密码登录不会被自动关掉。启用 ufw/firewalld 前会先放行探测到的 SSH 端口；探测不到就拒绝启用。即便如此，也请留好云厂商控制台或 VNC。
+普通 `init` / `doctor` 不会擅自关掉 SSH 密码登录。要用 `tmd ssh harden --apply` 时，必须先确认密钥能登录；校验失败会自动回滚。启用 ufw/firewalld 前会先放行探测到的 SSH 端口。即便如此，也请留好云厂商控制台或 VNC。
 
 **用户安装后为什么找不到 `tuxmend`？**  
 非 root 安装会写到 `~/.local/bin/tuxmend`。如果该目录不在 `PATH` 里，按安装结束时的提示把它加进去。
