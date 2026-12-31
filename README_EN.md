@@ -11,7 +11,7 @@ You just got a VPS, and the next step is a pile of half-remembered commands. **t
 
 It is a single Python 3 script with no third-party packages. Use it to inspect a new box, review updates, DNS, disks, and listening ports, open a local operations panel with two-step confirmation, or check several machines you already own over SSH.
 
-> After install the command is `tuxmend`; the script file is still `linux_guardian.py`. Current version: **0.6.0**. Repository: <https://github.com/vplkos/tuxmend>.
+> After install the command is `tuxmend`; the script file is still `linux_guardian.py`. Current version: **0.6.1**. Repository: <https://github.com/vplkos/tuxmend>.
 
 ## Quick Start
 
@@ -30,19 +30,19 @@ sudo install -m 755 linux_guardian.py /usr/local/bin/tuxmend
 tuxmend doctor
 ```
 
-`doctor` does not change the system. Read the findings first, then decide whether a write action such as `sudo tuxmend init --apply` is worth running.
+`doctor` does not change the system. After you read the findings, run `sudo tuxmend doctor -i` (or `sudo tuxmend fix`) to fix items one by one: each successful change immediately refreshes the live score, and you can skip whatever you do not want to touch.
 
 ## What it looks like
 
-**Web operations panel** (`tuxmend web`): v0.6.0 adds one-click checkup, clean, security patches, and optimize actions, with two-step confirmation by default—preview the dry-run plan, then confirm before applying. Pass `--readonly` for a view-only mode.
+**Web operations panel** (`tuxmend web`): v0.6.1 groups the UI into five categories—Overview, Maintenance, Performance, Security, and Ops. Two-step confirmation stays the default: preview the dry-run plan, then confirm. After a successful fix the scores and checklist refresh immediately. Pass `--readonly` for a view-only mode.
 
-![tuxmend v0.6.0 operations panel](docs/web-panel.svg)
+![tuxmend v0.6.1 operations panel](docs/web-panel.svg)
 
-**One-shot terminal checkup** (`tuxmend doctor`): overall health score, security audit score, red/yellow/green results, login and brute-force findings, update and reboot reminders, and copyable next commands.
+**Interactive terminal checkup** (`tuxmend doctor` stays read-only; `sudo tuxmend doctor -i` or `sudo tuxmend fix` lets you pick remaining items, skip some, and choose security-only or full updates):
 
-![tuxmend doctor checkup](docs/doctor.svg)
+![tuxmend doctor interactive fix](docs/doctor.svg)
 
-> Both figures follow the v0.6.0 panel layout and doctor output. The example VPS has exhausted memory, 163 pending security updates, SSH password login still enabled, and brute-force sources. tuxmend puts those hidden problems in front of you and tells you what to type next.
+> Both figures follow the v0.6.1 panel layout and interactive doctor flow. The example VPS has exhausted memory, 163 pending security updates, SSH password login still enabled, and brute-force sources. tuxmend puts those hidden problems in front of you and lets you decide item by item.
 
 ---
 
@@ -73,11 +73,12 @@ Every subcommand accepts `--json` except `web`, which starts the dashboard inste
 | `update` | Show pending packages, security updates, reboot state, locks, and free disk. Default `--apply` installs security updates only; `--all` upgrades everything. Can toggle automatic security updates. **Never reboots** | `--apply` `--all` `--auto on/off` `--json` |
 | `dns` | Test resolvers and flag the Tailscale / `100.64.0.0/10` DNS trap | `--apply` `--servers` `--json` |
 | `disk` | Capacity, inodes, journals, package caches, Docker usage, large directories, SMART. Reports only | `--json` |
-| `doctor` | One-shot red/yellow/green checkup with copyable next commands | `--json` `--notify` |
+| `doctor` | One-shot red/yellow/green checkup with copyable next commands. `-i` starts interactive item-by-item repair | `--json` `--notify` `-i`/`--interactive` |
+| `fix` | Interactive item-by-item repair, same as `doctor -i` | none (exits on a non-TTY) |
 | `logins` | Successful login sources and SSH brute-force detection, read-only | `--json` |
 | `startup` | Enabled-service inventory and disable suggestions; core units cannot be disabled | `disable` / `enable`, `--apply` `--json` |
 | `notify` | Alert delivery over Webhook / Telegram / WeCom | `show` / `set` / `test` |
-| `web` | Beginner operations panel with shortcut buttons, notify/fleet forms, timezone/hostname, and mirror switching. Default `127.0.0.1:8765` + token; `--readonly` restores view-only mode | `--host` `--port` `--token` `--readonly` `--show-token` |
+| `web` | Five-category operations panel: preview or skip checklist items, auto-refresh after a successful fix. Default `127.0.0.1:8765` + token; `--readonly` restores view-only mode | `--host` `--port` `--token` `--readonly` `--show-token` |
 | `fleet` | Check machines you own over SSH keys | `list` / `add` / `remove` / `check`, `--name` `--host` `--user` `--port` `--identity` `--config` `--json` |
 | `ports` | Inspect local listeners; optionally scan a host you own | `--scan` `--ports` `--i-own-it` `--json` |
 | `sg` | Cloud security-group walkthrough. Without `--port`, prints general rules only | `--provider` `--port` `--proto` `--source` `--json` |
@@ -94,7 +95,7 @@ Every subcommand accepts `--json` except `web`, which starts the dashboard inste
 2. `tuxmend init`, review the plan, then `sudo tuxmend init --apply`.
 3. `tuxmend update`, then `sudo tuxmend update --apply` if the safety checks pass. Reboot yourself if the report says one is required.
 4. `tuxmend dns`, `tuxmend disk`, and `tuxmend ports`.
-5. `tuxmend doctor` for the overall picture.
+5. `tuxmend doctor` for the overall picture; to act on findings use `sudo tuxmend doctor -i` or `sudo tuxmend web`.
 6. Add `tuxmend fleet` and `tuxmend web` once you have more than one machine.
 
 ## Command notes
@@ -156,6 +157,21 @@ sudo tuxmend dns --apply --servers 223.5.5.5,119.29.29.29
 - If `systemd-resolved` is active, changes go through `resolvectl`. A NetworkManager or other `resolv.conf` symlink is not rewritten in place.
 - The current config is backed up, name resolution is tested afterwards, and a failed test rolls the change back.
 
+### `doctor` / `fix`
+
+```bash
+tuxmend doctor
+tuxmend doctor --json
+sudo tuxmend doctor -i
+sudo tuxmend fix
+```
+
+- Plain `tuxmend doctor`, `--json`, and non-TTY runs (scripts, cron, CI) stay read-only and non-interactive.
+- `-i` / `--interactive` or `tuxmend fix` starts the loop: run the checkup, then pick a remaining red/yellow item by number. `s <n>` skips, `r` rescans, `q` quits.
+- `[可交互修复]` items show a dry-run preview, then `确认执行？[y/N]` (default N). Updates can be security-only, full, or cancelled.
+- `[仅引导·防锁死]` items only print guidance. SSH, firewall, and high-risk ports are never changed automatically.
+- Non-root sessions can preview only. A non-TTY `-i`/`fix` exits cleanly instead of hanging.
+
 ### `web`
 
 ```bash
@@ -167,7 +183,8 @@ tuxmend web --show-token
 
 - Binds to `127.0.0.1:8765` by default. Use an SSH tunnel or a private network if you need to view it remotely.
 - **A token is always required.** If you omit `--token`, tuxmend reads or creates a local token file: `~/.config/tuxmend/web.token` for a normal user, `/var/lib/tuxmend/web.token` for root, mode `0600`. The token is never written into the systemd unit or process command line. `--show-token` prints the saved value.
-- The home page keeps the health score on top, then shows four beginner buttons: checkup, clean, security patches, and optimize. Each click opens a plain-language preview before anything runs.
+- The top navigation has five categories: Overview (default), Maintenance, Performance, Security, and Ops.
+- Overview shows the overall health score, security audit score, green/yellow/red counts, and four shortcut buttons. Fixable checklist items can be previewed and applied; **Skip for now** hides an item for this session. Any successful write in any category refreshes the scores and lists immediately.
 - By default this is an operations panel with two-step confirmation: preview the dry-run plan, then confirm before `--apply`. It can clean caches, install security or full updates, apply or restore optimize changes, switch mirrors, change timezone/NTP/hostname, save notify/fleet forms, disable or re-enable non-core startup units, and refresh fleet checks.
 - Notify and fleet can be filled in on the page. Secrets are shown only as configured, never echoed back.
 - Every POST write checks same-origin Host/Origin and a CSRF token, so a malicious page in the local browser cannot trigger actions.
@@ -396,6 +413,7 @@ When the process is not root, `ss`/`ufw` is missing, or systemd is not running, 
 - [x] fleet / ports / sg
 - [x] Panel shortcuts, notify/fleet forms, timezone/hostname, mirror speed-test
 - [x] Security vs full updates, automatic security-update toggle, per-item optimize and swap guards, Docker clean preview
+- [x] Interactive doctor repair loop, five-category web panel, auto-refresh after fixes
 
 ## License
 

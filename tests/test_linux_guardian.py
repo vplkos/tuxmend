@@ -917,7 +917,7 @@ def test_cli_060_help_and_dry_run(capsys):
         lg.main(["mirror", "--help"])
     except SystemExit as e:
         assert e.code == 0
-    assert lg.VERSION == "0.6.0"
+    assert lg.VERSION == "0.6.1"
 
 
 def test_optimize_preview_survives_unreadable_root_state(tmp_path, monkeypatch):
@@ -1100,7 +1100,8 @@ def test_filemax_preview_keeps_higher_value(monkeypatch):
     item = next(i for i in report["items"] if i.get("id") == "filemax")
     assert "已达标，保持原值不变" in str(item["current"]) + str(item["recommended"]) + item["detail"]
     assert "1048576" not in str(item["recommended"])
-    assert "tcp_fastopen=3" in str(item["recommended"])
+    assert "tcp_fastopen：3" in str(item["recommended"])
+    assert "file-max=" not in str(item["current"])
 
 
 def test_logins_dns_autoupdate_hints(monkeypatch, capsys):
@@ -1242,7 +1243,7 @@ def test_web_hides_inapplicable_doctor_actions(monkeypatch):
     assert lg._web_safe_actions_for_check({
         "name": "系统更新", "level": "yellow",
         "detail": "软件源索引为空，尚未更新缓存，请先执行 apt update",
-    }) is None
+    }) == "apt_update"
     html = lg._web_render_home(
         {"level": "yellow", "score": 70, "audit_score": 60, "grade": "C",
          "conclusion": "x", "counts": {"green": 0, "yellow": 1, "red": 0},
@@ -1254,9 +1255,10 @@ def test_web_hides_inapplicable_doctor_actions(monkeypatch):
          "memory": {}, "disks": []},
         [],
     )
-    assert "需先 apt update" in html
-    doctor_html = html.split('data-panel="doctor"', 1)[1].split("</section>", 1)[0]
-    assert 'data-action="update"' not in doctor_html
+    assert "请先执行 apt update；点右侧按钮可先刷新软件源索引" in html or "点右侧按钮可先刷新软件源索引" in html
+    checks_html = html.split('id="checks"', 1)[1].split("</ul>", 1)[0]
+    assert 'data-action="update"' not in checks_html
+    assert 'data-action="apt_update"' in checks_html
 
 
 def test_mirror_api_includes_failure_reason(monkeypatch):
@@ -1282,3 +1284,300 @@ def test_mirror_api_includes_failure_reason(monkeypatch):
         assert "HTTP " in lg._WEB_JS
     finally:
         s.shutdown()
+
+
+def _fake_doctor(score, checks, audit=50, grade="C"):
+    counts = {lv: sum(1 for c in checks if c["level"] == lv)
+              for lv in ("green", "yellow", "red")}
+    return {"score": score, "grade": grade, "audit_score": audit,
+            "counts": counts, "conclusion": "demo", "checks": checks,
+            "level": "red" if counts["red"] else "yellow",
+            "note": "只读体检，未执行任何修复；修复命令请逐条确认后手动复制执行"}
+
+
+def _update_ssh_checks(update_level="yellow"):
+    return [
+        {"name": "系统更新", "level": update_level,
+         "detail": "3 个待更新，其中安全更新 2 个" if update_level != "green" else "0 个待更新",
+         "fix_cmd": None if update_level == "green" else "sudo tuxmend update --apply"},
+        {"name": "SSH 安全", "level": "yellow",
+         "detail": "密码登录未显式关闭", "fix_cmd": "edit sshd_config"},
+        {"name": "暴露端口", "level": "red",
+         "detail": "6379/tcp Redis", "fix_cmd": "sudo tuxmend ports"},
+    ]
+
+
+def test_plain_doctor_stays_noninteractive(monkeypatch, capsys):
+    called = []
+    monkeypatch.setattr("builtins.input", lambda *a, **k: called.append(a) or "q")
+    monkeypatch.setattr(lg, "update_check", lambda: {"pending_updates": 0, "security_updates": 0})
+    monkeypatch.setattr(lg, "dns_check", lambda: {"ok": True})
+    monkeypatch.setattr(lg, "disk_report", lambda: {"level": "green", "conclusion": "ok",
+                                                    "findings": [], "suggestions": []})
+    monkeypatch.setattr(lg, "doctor", lambda **k: _fake_doctor(80, [
+        {"name": "系统更新", "level": "green", "detail": "0 个待更新", "fix_cmd": None}
+    ], audit=70, grade="B"))
+    assert lg.main(["doctor"]) == 0
+    out = capsys.readouterr().out
+    assert called == []
+    assert "进入交互式逐项修复。不带参数的 tuxmend doctor 仍然只读。" not in out
+    assert "sudo tuxmend doctor -i" in out
+    assert lg.main(["doctor", "--json"]) == 0
+    assert called == []
+    assert '"score"' in capsys.readouterr().out
+
+
+def test_interactive_fix_apply_rescans(monkeypatch, capsys):
+    monkeypatch.setattr(lg, "_systemd_running", lambda: False)
+    docs = [
+        _fake_doctor(45, _update_ssh_checks("yellow"), audit=40),
+        _fake_doctor(65, _update_ssh_checks("green"), audit=55),
+    ]
+    applied = []
+
+    def doctor_fn():
+        return docs[0] if len(docs) == 1 else docs.pop(0)
+
+    def preview_fn(action, params=None):
+        return {"title": action, "plain": "preview " + action, "warning": "gate"}
+
+    def apply_fn(action, params=None):
+        applied.append(action)
+        return {"applied": True}
+
+    answers = iter(["1", "1", "y", "q"])
+    rc = lg.run_doctor_interactive(
+        input_fn=lambda _p: next(answers), doctor_fn=doctor_fn,
+        preview_fn=preview_fn, apply_fn=apply_fn, is_root=True)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert applied == ["update"]
+    assert "综合健康分 45 → 65" in out
+    assert "已修复" in out
+    assert "[可交互修复]" in out
+
+
+def test_interactive_cancel_skip_and_quit(monkeypatch, capsys):
+    monkeypatch.setattr(lg, "_systemd_running", lambda: False)
+    applied = []
+    answers = iter(["1", "1", "n", "s 1", "q"])
+    rc = lg.run_doctor_interactive(
+        input_fn=lambda _p: next(answers),
+        doctor_fn=lambda: _fake_doctor(45, _update_ssh_checks()),
+        preview_fn=lambda action, params=None: {"title": action, "plain": "p"},
+        apply_fn=lambda action, params=None: applied.append(action) or {"applied": True},
+        is_root=True)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert applied == []
+    assert "已取消，未改系统" in out
+    assert "已跳过" in out
+    assert "已退出交互修复" in out
+
+
+def test_interactive_update_choice_all_and_cancel(monkeypatch, capsys):
+    monkeypatch.setattr(lg, "_systemd_running", lambda: False)
+    applied = []
+    answers = iter(["1", "0", "1", "2", "y", "q"])
+    rc = lg.run_doctor_interactive(
+        input_fn=lambda _p: next(answers),
+        doctor_fn=lambda: _fake_doctor(45, _update_ssh_checks()),
+        preview_fn=lambda action, params=None: {"title": action, "plain": "preview " + action},
+        apply_fn=lambda action, params=None: applied.append(action) or {"applied": True},
+        is_root=True)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert applied == ["update_all"]
+    assert "已取消更新" in out
+    assert "[2] 安装全部更新" in out
+
+
+def test_interactive_lockout_items_show_guidance(monkeypatch, capsys):
+    monkeypatch.setattr(lg, "_systemd_running", lambda: False)
+    applied = []
+    answers = iter(["2", "3", "q"])
+    rc = lg.run_doctor_interactive(
+        input_fn=lambda _p: next(answers),
+        doctor_fn=lambda: _fake_doctor(40, _update_ssh_checks()),
+        preview_fn=lambda action, params=None: {"title": action, "plain": "p"},
+        apply_fn=lambda action, params=None: applied.append(action) or {"applied": True},
+        is_root=True)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert applied == []
+    assert "[仅引导·防锁死]" in out
+    assert "不会自动改" in out
+    assert "PermitRootLogin" in out
+    assert "安全组" in out
+
+
+def test_interactive_non_root_previews_only(monkeypatch, capsys):
+    monkeypatch.setattr(lg, "_systemd_running", lambda: False)
+    applied = []
+    answers = iter(["1", "1", "q"])
+    rc = lg.run_doctor_interactive(
+        input_fn=lambda _p: next(answers),
+        doctor_fn=lambda: _fake_doctor(45, _update_ssh_checks()),
+        preview_fn=lambda action, params=None: {"title": "安全更新", "plain": "dry-run plan"},
+        apply_fn=lambda action, params=None: applied.append(action) or {"applied": True},
+        is_root=False)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert applied == []
+    assert "dry-run plan" in out
+    assert "当前非 root，只能预览；执行修改请运行 sudo tuxmend doctor -i" in out
+
+
+def test_interactive_nontty_and_eof(monkeypatch, capsys):
+    monkeypatch.setattr(lg.sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(lg, "_DOCTOR_TEST_INPUT", None)
+    assert lg.main(["doctor", "-i"]) == 2
+    out = capsys.readouterr().out
+    assert "当前不是交互终端" in out
+    assert "Traceback" not in out
+    assert lg.main(["fix"]) == 2
+    assert "当前不是交互终端" in capsys.readouterr().out
+
+    def boom(_prompt):
+        raise EOFError
+
+    rc = lg.run_doctor_interactive(
+        input_fn=boom,
+        doctor_fn=lambda: _fake_doctor(90, [
+            {"name": "系统更新", "level": "green", "detail": "ok", "fix_cmd": None}
+        ], audit=90, grade="A"),
+        is_root=True)
+    assert rc == 0
+    assert "输入结束，已退出交互修复" in capsys.readouterr().out
+
+
+def test_web_five_category_layout_and_refresh_hooks():
+    html = lg._web_render_home(
+        {"level": "yellow", "score": 70, "audit_score": 60, "grade": "C",
+         "conclusion": "x", "counts": {"green": 2, "yellow": 1, "red": 0},
+         "checks": [{"level": "yellow", "name": "系统更新",
+                     "detail": "3 个待更新", "fix_cmd": "sudo tuxmend update --apply"}],
+         "time": "now"},
+        {"host": "h", "os": "os", "kernel": "k", "load": {},
+         "memory": {"used_percent": 1, "available": 1, "total": 2}, "disks": []},
+        [],
+    )
+    for label in ("体检与概览", "系统维护", "性能与基础", "安全防护", "运维扩展"):
+        assert label in html
+    assert html.count("data-tab=") == 5
+    assert 'data-tab="clean"' not in html
+    assert 'data-panel="overview"' in html
+    assert 'data-panel="maintain"' in html
+    assert 'data-section="mirror"' in html
+    assert 'data-section="update"' in html
+    assert 'data-section="clean"' in html
+    assert 'data-section="optimize"' in html
+    assert 'data-section="startup"' in html
+    assert 'data-section="settings"' in html
+    assert "暂不处理" in html
+    assert "[可交互修复]" in html
+    assert "综合健康分" in html and "安全审计分" in html
+    assert "绿 2 / 黄 1 / 红 0" in html
+    js = lg._WEB_JS
+    assert "/api/doctor?refresh=1" in js
+    assert "refreshAll()" in js
+    assert "暂不处理" in js
+    assert "showTab('overview')" in js
+    for label in ("一键体检", "一键清理", "一键打安全补丁", "一键加速优化"):
+        assert label in html
+    assert "保存配置" in html and "立即巡检" in html
+    assert "tz-select" in html
+
+
+def test_issue_tags_lockout_vs_manual():
+    assert lg.classify_doctor_check({
+        "name": "SSH 安全", "level": "yellow", "detail": "密码登录"
+    })["tag"] == "[仅引导·防锁死]"
+    assert lg.classify_doctor_check({
+        "name": "防火墙", "level": "yellow", "detail": "未启用"
+    })["tag"] == "[仅引导·防锁死]"
+    assert lg.classify_doctor_check({
+        "name": "暴露端口", "level": "red", "detail": "6379/tcp"
+    })["tag"] == "[仅引导·防锁死]"
+    assert lg.classify_doctor_check({
+        "name": "内存", "level": "red", "detail": "已用 97%"
+    })["tag"] == "[手动核对]"
+    assert lg.classify_doctor_check({
+        "name": "登录来源", "level": "yellow", "detail": "新 IP"
+    })["tag"] == "[手动核对]"
+    assert lg.classify_doctor_check({
+        "name": "systemd 服务", "level": "yellow",
+        "detail": "当前环境未运行 systemd，已跳过",
+    })["tag"] == "[只读/已跳过]"
+    assert lg.classify_doctor_check({
+        "name": "登录日志", "level": "yellow", "detail": "无权读取或无登录日志"
+    })["tag"] == "[只读/已跳过]"
+    html = lg._web_render_home(
+        {"level": "red", "score": 40, "audit_score": 40, "grade": "D",
+         "conclusion": "x", "counts": {"green": 0, "yellow": 1, "red": 1},
+         "checks": [
+             {"level": "red", "name": "内存", "detail": "已用 97%",
+              "fix_cmd": "free -h"},
+             {"level": "yellow", "name": "SSH 安全", "detail": "密码登录",
+              "fix_cmd": "edit sshd_config"},
+         ],
+         "time": "now"},
+        {"host": "h", "os": "os", "kernel": "k", "load": {},
+         "memory": {}, "disks": []},
+        [],
+    )
+    assert "[手动核对]" in html
+    assert "[仅引导·防锁死]" in html
+    mem_html = html.split("内存", 1)[1].split("</li>", 1)[0]
+    assert "[仅引导·防锁死]" not in mem_html
+
+
+def test_guide_lines_skip_copy_when_no_fix_cmd():
+    lines = lg._guide_lines({
+        "check": {"name": "systemd 服务", "detail": "当前环境未运行 systemd，已跳过",
+                  "fix_cmd": None},
+        "lockout": False,
+    })
+    text = "\n".join(lines)
+    assert "请复制上方修复命令" not in text
+    assert "锁死" not in text
+
+
+def test_settings_ntp_unavailable_without_systemd(monkeypatch):
+    monkeypatch.setattr(lg, "_systemd_running", lambda: False)
+    monkeypatch.setattr(lg, "which", lambda name: name == "timedatectl")
+    report = lg.settings_report()
+    assert report["systemd"] is False
+    assert report["ntp_available"] is False
+    html = lg._web_render_home(
+        {"level": "green", "score": 100, "audit_score": 100, "grade": "A",
+         "conclusion": "ok", "counts": {"green": 1, "yellow": 0, "red": 0},
+         "checks": [], "time": "now"},
+        {"host": "h", "os": "os", "kernel": "k", "load": {},
+         "memory": {}, "disks": []},
+        [],
+        {"readonly": False, "is_root": False, "csrf": "x"},
+    )
+    assert "不可用（非 systemd 环境）" in lg._WEB_JS
+    assert 'data-action="ntp_on"' in html
+    assert "docker-clean-btn" in html
+    assert 'data-root="0"' in html
+    assert "当前非 root，只能预览；执行修改请运行 sudo tuxmend web" in html
+    assert "暂无操作记录" in lg._WEB_JS
+    assert "overflow-wrap:anywhere" in html.replace(" ", "")
+    assert "word-break:break-all" not in html.replace(" ", "")
+
+
+def test_interactive_opening_copy(monkeypatch, capsys):
+    monkeypatch.setattr(lg, "_systemd_running", lambda: False)
+    answers = iter(["q"])
+    rc = lg.run_doctor_interactive(
+        input_fn=lambda _p: next(answers),
+        doctor_fn=lambda: _fake_doctor(90, [
+            {"name": "系统更新", "level": "green", "detail": "ok", "fix_cmd": None}
+        ], audit=90, grade="A"),
+        is_root=True)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "不带参数的 tuxmend doctor 仍然只读" in out
+    assert "plain 的 tuxmend doctor" not in out
