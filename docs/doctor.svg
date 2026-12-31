@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="834" viewBox="0 0 1280 834">
+<rect x="0" y="0" width="1280" height="834" rx="0" fill="#181c22" stroke="none"/>
+<rect x="0" y="0" width="1280" height="64" rx="0" fill="#262c36" stroke="none"/>
+<circle cx="36" cy="32" r="10" fill="#ff5f56"/>
+<circle cx="70" cy="32" r="10" fill="#ffbd2e"/>
+<circle cx="104" cy="32" r="10" fill="#27c93f"/>
+<text x="140" y="40" font-size="20" fill="#c8d2dc"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">tuxmend doctor — 一键体检</text>
+<text x="36" y="104" font-size="21" fill="#8ce6a0"  style="font-family:ui-monospace,Menlo,Consolas,monospace">$ tuxmend doctor</text>
+<circle cx="44" cy="133" r="8" fill="#d92d20"/>
+<text x="64" y="140" font-size="21" fill="#ffd278"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">一键体检 65/100（C 级）  绿5 黄4 红1</text>
+<text x="64" y="176" font-size="21" fill="#e6ecf2"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">有 1 处红色问题，先处理「内存」：已用 97.3%，可用 213.8M/7.8G</text>
+<circle cx="44" cy="205" r="8" fill="#d92d20"/>
+<text x="64" y="212" font-size="21" fill="#e6ecf2"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">内存：已用 97.3%，可用 213.8M/7.8G</text>
+<text x="64" y="248" font-size="21" fill="#96b4d7"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">   修复：free -h; ps aux --sort=-%mem | head  # 先看谁吃内存，别乱 kill</text>
+<circle cx="44" cy="277" r="8" fill="#1a9e4b"/>
+<text x="64" y="284" font-size="21" fill="#e6ecf2"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">系统负载：load1 0.53 / 4 核</text>
+<circle cx="44" cy="313" r="8" fill="#1a9e4b"/>
+<text x="64" y="320" font-size="21" fill="#e6ecf2"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">systemd 服务：无失败服务</text>
+<circle cx="44" cy="349" r="8" fill="#1a9e4b"/>
+<text x="64" y="356" font-size="21" fill="#e6ecf2"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">磁盘：磁盘健康；安全清理约可回收 743.8M</text>
+<text x="64" y="392" font-size="21" fill="#96b4d7"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">   修复：sudo apt-get clean</text>
+<circle cx="44" cy="421" r="8" fill="#f5b301"/>
+<text x="64" y="428" font-size="21" fill="#e6ecf2"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">系统更新：197 个待更新，其中安全更新 163 个</text>
+<text x="64" y="464" font-size="21" fill="#96b4d7"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">   修复：sudo tuxmend update --apply  # 只装安全更新，带安全门</text>
+<circle cx="44" cy="493" r="8" fill="#1a9e4b"/>
+<text x="64" y="500" font-size="21" fill="#e6ecf2"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">DNS 解析：解析正常</text>
+<circle cx="44" cy="529" r="8" fill="#f5b301"/>
+<text x="64" y="536" font-size="21" fill="#e6ecf2"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">时间同步：无法确认对时</text>
+<text x="64" y="572" font-size="21" fill="#96b4d7"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">   修复：sudo timedatectl set-ntp true</text>
+<circle cx="44" cy="601" r="8" fill="#f5b301"/>
+<text x="64" y="608" font-size="21" fill="#e6ecf2"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">SSH 安全：root 登录未禁用；密码登录未显式关闭</text>
+<text x="64" y="644" font-size="21" fill="#96b4d7"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">   修复：先确认密钥能登录，再改 sshd_config（改前备份）</text>
+<circle cx="44" cy="673" r="8" fill="#1a9e4b"/>
+<text x="64" y="680" font-size="21" fill="#e6ecf2"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">防火墙：nftables 已安装（未深查规则）</text>
+<circle cx="44" cy="709" r="8" fill="#f5b301"/>
+<text x="64" y="716" font-size="21" fill="#e6ecf2"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">其他安全巡检：fail2ban 未安装；自动安全更新未发现</text>
+<text x="64" y="752" font-size="21" fill="#96b4d7"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">   修复：sudo apt-get install -y fail2ban &amp;&amp; sudo systemctl enable --now fail2ban</text>
+<text x="64" y="788" font-size="21" fill="#e6ecf2"  style="font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">只读体检，未执行任何修复；修复命令请逐条确认后手动复制执行</text>
+</svg>

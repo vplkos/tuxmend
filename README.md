@@ -7,6 +7,18 @@ Windows 有电脑安全管家，Linux 没有——那就自己做一个。
 
 > 原名 tuxguard，现改名 **tuxmend**。仓库：<https://github.com/vplkos/tuxmend>，安装后命令为 `tuxmend`，脚本文件仍为 `linux_guardian.py`。
 
+## 长啥样
+
+**Web 只读面板**（`tuxmend web`，浏览器里看体检结论、内存/磁盘、体检明细，每条问题带可复制的修复命令）：
+
+![tuxmend Web 只读面板](docs/web-panel.svg)
+
+**终端一键体检**（`tuxmend doctor`，红黄绿 + 总分 + 修复命令，只读不乱改）：
+
+![tuxmend doctor 一键体检](docs/doctor.svg)
+
+> 上面两张图是在一台真实机器上跑出的结果：内存吃满被标红、163 个安全更新没打、SSH 还开着密码登录——tuxmend 就是把这些平时看不见的问题摆到你面前，并告诉你下一步敲什么。
+
 ---
 
 ## ⚠️ 重要声明（先看完再用）
