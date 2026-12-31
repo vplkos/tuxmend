@@ -572,3 +572,713 @@ def test_cli_new_commands_help():
         lg.main(["startup", "--help"])
     except SystemExit as e:
         assert e.code == 0
+
+
+def test_timezone_and_hostname_reject_injection():
+    assert lg.validate_timezone("Asia/Shanghai") == "Asia/Shanghai"
+    assert lg.validate_timezone("UTC") == "UTC"
+    for bad in ("../etc/passwd", "Asia/Shanghai;id", "/etc/passwd",
+                "Asia/Shanghai$(reboot)", "-UTC", "Asia/Shanghai\nreboot"):
+        try:
+            lg.validate_timezone(bad)
+            assert False, bad
+        except ValueError:
+            pass
+    assert lg.validate_hostname("web-01.example.com") == "web-01.example.com"
+    for bad in ("bad host", "-evil", "evil-", "a..b", "host;id",
+                "host$(reboot)", "a" * 254):
+        try:
+            lg.validate_hostname(bad)
+            assert False, bad
+        except ValueError:
+            pass
+    r = lg.do_timezone("Asia/Shanghai;rm", apply=True)
+    assert r["refused"] is True
+    r = lg.do_hostname("bad host", apply=False)
+    assert r["refused"] is True
+
+
+def test_mirror_sources_list_and_deb822_only_main():
+    classic = (
+        "deb http://archive.ubuntu.com/ubuntu noble main\n"
+        "deb https://dl.google.com/linux/chrome/deb stable main\n"
+        "deb http://security.ubuntu.com/ubuntu noble-security main\n"
+    )
+    new, n = lg.rewrite_sources_list(classic, "https://mirrors.tuna.tsinghua.edu.cn/ubuntu")
+    assert n == 2
+    assert "mirrors.tuna.tsinghua.edu.cn/ubuntu" in new
+    assert "dl.google.com/linux/chrome" in new
+    deb822 = (
+        "Types: deb\n"
+        "URIs: http://archive.ubuntu.com/ubuntu/\n"
+        "Suites: noble noble-updates\n\n"
+        "Types: deb\n"
+        "URIs: https://download.docker.com/linux/ubuntu\n"
+        "Suites: noble\n"
+    )
+    new, n = lg.rewrite_deb822(deb822, "https://mirrors.ustc.edu.cn/ubuntu")
+    assert n == 1
+    assert "URIs: https://mirrors.ustc.edu.cn/ubuntu" in new
+    assert "download.docker.com" in new
+    rows = lg.parse_sources_list(classic)
+    assert rows[0]["main"] is True
+    assert rows[1]["main"] is False
+
+
+def test_mirror_set_rollback_on_refresh_failure(tmp_path, monkeypatch):
+    sources = tmp_path / "sources.list"
+    original = "deb http://archive.ubuntu.com/ubuntu noble main\n"
+    sources.write_text(original, encoding="utf-8")
+    sources_d = tmp_path / "sources.list.d"
+    sources_d.mkdir()
+    third = sources_d / "docker.list"
+    third.write_text("deb https://download.docker.com/linux/ubuntu noble stable\n",
+                     encoding="utf-8")
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(lg, "pkg_manager", lambda: "apt-get")
+
+    def fake_run(cmd, timeout=15):
+        if cmd[:2] == ["apt-get", "update"]:
+            return 1, "", "mirror broken"
+        return 0, "", ""
+
+    monkeypatch.setattr(lg, "run", fake_run)
+    r = lg.do_mirror_set("tuna", apply=True, sources_list=str(sources),
+                         sources_d=str(sources_d), refresh=True, family="ubuntu")
+    assert r["applied"] is False
+    assert r["rolled_back"] is True
+    assert sources.read_text(encoding="utf-8") == original
+    assert "download.docker.com" in third.read_text(encoding="utf-8")
+
+
+def test_mirror_set_rewrites_deb822_main_only(tmp_path, monkeypatch):
+    sources = tmp_path / "sources.list"
+    sources.write_text("# moved to deb822\n", encoding="utf-8")
+    sources_d = tmp_path / "sources.list.d"
+    sources_d.mkdir()
+    ubuntu = sources_d / "ubuntu.sources"
+    ubuntu.write_text(
+        "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: noble\n\n"
+        "Types: deb\nURIs: http://security.ubuntu.com/ubuntu/\nSuites: noble-security\n",
+        encoding="utf-8")
+    chrome = sources_d / "google-chrome.sources"
+    chrome.write_text("Types: deb\nURIs: https://dl.google.com/linux/chrome-stable/deb/\n",
+                      encoding="utf-8")
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    r = lg.do_mirror_set("aliyun", apply=True, sources_list=str(sources),
+                         sources_d=str(sources_d), refresh=False, family="ubuntu")
+    assert r["applied"] is True
+    text = ubuntu.read_text(encoding="utf-8")
+    assert text.count("https://mirrors.aliyun.com/ubuntu") == 2
+    assert "dl.google.com" in chrome.read_text(encoding="utf-8")
+    dry = lg.do_mirror_set("tuna", apply=False, sources_list=str(sources),
+                           sources_d=str(sources_d), family="ubuntu")
+    assert dry["applied"] is False
+    assert "aliyun" in ubuntu.read_text(encoding="utf-8")
+
+
+def test_update_noninteractive_and_all_gate(monkeypatch):
+    captured = []
+
+    def fake_run(cmd, timeout=15):
+        captured.append(list(cmd))
+        if cmd[:2] == ["apt-config", "dump"]:
+            return 0, 'Unattended-Upgrade::Automatic-Reboot "false";', ""
+        return 0, "", ""
+
+    monkeypatch.setattr(lg, "pkg_manager", lambda: "apt-get")
+    monkeypatch.setattr(lg, "which", lambda name: False)
+    monkeypatch.setattr(lg, "run", fake_run)
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(lg, "update_check", lambda: {
+        "pkg_manager": "apt-get", "pending_updates": 2, "security_updates": 1,
+        "pending_packages": ["openssl", "bash"], "security_packages": ["openssl"],
+        "pending_packages_sample": ["openssl"], "note": "",
+        "reboot": {"required": False, "packages": [], "detail": "不需要重启"},
+        "kernel_running": "test", "lock": {"locked": False, "detail": "无锁"},
+        "disk_root": {"free": 10 * 1024 ** 3, "used_percent": 10, "total": 20, "path": "/"},
+        "disk_boot": None, "unattended_upgrade_installed": False,
+        "auto_update": {"enabled": False},
+    })
+    monkeypatch.setattr(lg, "_apt_security_packages", lambda: ["openssl"])
+    monkeypatch.setattr(lg, "reboot_required_info", lambda pm=None: {
+        "required": False, "packages": [], "detail": "不需要重启"})
+    r = lg.do_update(apply=True, upgrade_all=False)
+    assert r["applied"] is True
+    joined = [" ".join(c) for c in captured]
+    assert any("DEBIAN_FRONTEND=noninteractive" in x for x in joined)
+    assert any("--force-confdef" in x and "--force-confold" in x for x in joined)
+    assert any("install --only-upgrade openssl" in x for x in joined)
+    captured.clear()
+    r = lg.do_update(apply=True, upgrade_all=True)
+    assert r["applied"] is True and r["upgrade_all"] is True
+    joined = [" ".join(c) for c in captured]
+    assert any(x.endswith("upgrade") or " apt-get -y " in x for x in joined)
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 1000)
+    denied = lg.do_update(apply=True, upgrade_all=True)
+    assert denied["refused"] is True
+    dry = lg.do_update(apply=False, upgrade_all=True)
+    assert dry["applied"] is False
+    assert "--all" in (dry.get("hint") or "")
+
+
+def test_optimize_only_journald_swap_restore(tmp_path, monkeypatch):
+    report = lg.optimize_report(journald_file=str(tmp_path / "j.conf"),
+                                swap_path=str(tmp_path / "swapfile"),
+                                fstab=str(tmp_path / "fstab"),
+                                state_dir=str(tmp_path / "state"))
+    ids = {i.get("id") for i in report["items"] if i.get("id")}
+    assert {"swappiness", "somaxconn", "bbr", "fstrim", "journald", "filemax", "swap"} <= ids
+    only = lg.do_optimize(apply=False, only="journald,swap")
+    assert only["only"] == ["journald", "swap"]
+    try:
+        lg.do_optimize(apply=False, only="nope")
+    except Exception:
+        assert False
+    bad = lg.do_optimize(apply=False, only="nope")
+    assert "未知优化项" in (bad.get("error") or "")
+
+    jfile = tmp_path / "99-tuxmend.conf"
+    state = tmp_path / "state"
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(lg, "_systemd_running", lambda: False)
+    monkeypatch.setattr(lg, "optimize_report", lambda *a, **k: {
+        "items": [],
+        "suggestions": [{"name": "journald 日志上限", "id": "journald",
+                         "action": "journald", "status": "suggest",
+                         "current": None, "recommended": "SystemMaxUse=200M",
+                         "detail": "x"}],
+    })
+    r = lg.do_optimize(apply=True, sysctl_file=str(tmp_path / "sysctl.conf"),
+                       state_dir=str(state), journald_file=str(jfile), only="journald")
+    assert r["applied"] is True
+    assert "SystemMaxUse=200M" in jfile.read_text(encoding="utf-8")
+    restored = lg.do_optimize_restore(apply=True, sysctl_file=str(tmp_path / "sysctl.conf"),
+                                      state_dir=str(state), journald_file=str(jfile))
+    assert restored["applied"] is True
+    assert not jfile.exists()
+
+    monkeypatch.setattr(lg, "_swap_blockers", lambda: ["当前是 openvz 容器/虚拟化环境，通常不能创建常规 swapfile，已拒绝"])
+    monkeypatch.setattr(lg, "optimize_report", lambda *a, **k: {
+        "items": [],
+        "suggestions": [{"name": "swap", "id": "swap", "action": "swap",
+                         "status": "suggest", "recommended": "1G",
+                         "current": None, "detail": "x"}],
+    })
+    blocked = lg.do_optimize(apply=True, state_dir=str(tmp_path / "state2"),
+                             swap_path=str(tmp_path / "swapfile"),
+                             fstab=str(tmp_path / "fstab"), only="swap")
+    assert blocked["applied"] is False
+    assert "openvz" in (blocked.get("error") or "")
+
+    monkeypatch.setattr(lg, "_swap_blockers", lambda: ["根文件系统是 btrfs，不支持常规 swapfile，已拒绝"])
+    blocked = lg.do_optimize(apply=True, state_dir=str(tmp_path / "state3"),
+                             swap_path=str(tmp_path / "swapfile"),
+                             fstab=str(tmp_path / "fstab"), only="swap")
+    assert "btrfs" in (blocked.get("error") or "")
+
+    # 用户原有 swap 没有标记，还原时不得删除
+    user_swap = tmp_path / "userswap"
+    user_swap.write_text("keep", encoding="utf-8")
+    fstab = tmp_path / "fstab"
+    fstab.write_text(f"{user_swap} none swap sw 0 0\n", encoding="utf-8")
+    state_dir = tmp_path / "state4"
+    state_dir.mkdir()
+    (state_dir / "state.json").write_text("{}", encoding="utf-8")
+    lg.do_optimize_restore(apply=True, sysctl_file=str(tmp_path / "none.conf"),
+                           state_dir=str(state_dir), journald_file=str(tmp_path / "noj"),
+                           swap_path=str(user_swap), fstab=str(fstab))
+    assert user_swap.exists()
+    assert "keep" in user_swap.read_text(encoding="utf-8")
+
+
+def test_docker_clean_preview_default_skips_apply(monkeypatch):
+    monkeypatch.setattr(lg, "which", lambda name: name == "docker")
+    def fake_run(cmd, timeout=15):
+        if cmd[:2] == ["docker", "info"]:
+            return 0, "ok", ""
+        if cmd[:2] == ["docker", "images"]:
+            return 0, "abc123 12MB <none>", ""
+        if cmd[:3] == ["docker", "system", "df"]:
+            return 0, "Build Cache  3  1.2GB", ""
+        return 0, "", ""
+    monkeypatch.setattr(lg, "run", fake_run)
+    preview = lg.docker_clean_preview()
+    assert preview["available"] is True
+    assert preview["dangling_count"] == 1
+    plan = lg.do_clean(apply=False)
+    assert plan["docker"]["available"] is True
+    assert all("docker" not in a for a in plan["actions"])
+    with_docker = lg.do_clean(apply=False, docker=True)
+    assert any("docker builder prune" in a for a in with_docker["actions"])
+    assert any("docker image prune" in a for a in with_docker["actions"])
+    assert all("volume" not in a for a in with_docker["actions"])
+
+
+def test_web_notify_fleet_forms_redact_and_csrf(tmp_path, monkeypatch):
+    import threading
+    import urllib.error
+    import urllib.request
+
+    notify_path = tmp_path / "notify.json"
+    fleet_path = tmp_path / "fleet.json"
+    monkeypatch.setattr(lg, "notify_config_path",
+                        lambda path=None: Path(path) if path else notify_path)
+    monkeypatch.setattr(lg, "_fleet_path",
+                        lambda path=None: Path(path) if path else fleet_path)
+
+    s = lg.make_web_server("127.0.0.1", 0, token="t")
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{s.server_address[1]}"
+    try:
+        no_csrf = urllib.request.Request(
+            base + "/api/preview",
+            data=b'{"action":"notify_save","params":{"webhook":"https://example.com/hook"}}',
+            method="POST",
+            headers={"X-Tuxmend-Token": "t",
+                     "Origin": f"http://127.0.0.1:{s.server_address[1]}",
+                     "Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(no_csrf)
+            assert False
+        except urllib.error.HTTPError as e:
+            assert e.code == 403
+
+        preview = urllib.request.Request(
+            base + "/api/preview",
+            data=b'{"action":"notify_save","params":{"webhook":"https://secret.example/hook","telegram_bot_token":"123:ABC-DEF","telegram_chat_id":"42"}}',
+            method="POST", headers=_web_headers(s))
+        body = json_load(urllib.request.urlopen(preview).read())
+        assert body["confirm_id"]
+        dumped = str(body)
+        assert "secret.example" not in dumped
+        assert "ABC-DEF" not in dumped
+        apply = urllib.request.Request(
+            base + "/api/apply",
+            data=('{"confirm_id":"%s"}' % body["confirm_id"]).encode(),
+            method="POST", headers=_web_headers(s))
+        applied = json_load(urllib.request.urlopen(apply).read())
+        assert applied["ok"] is True
+        assert oct(notify_path.stat().st_mode & 0o777) == "0o600"
+        shown = json_load(urllib.request.urlopen(urllib.request.Request(
+            base + "/api/notify", headers={"X-Tuxmend-Token": "t"})).read())
+        assert shown["config"]["webhook"] == "已配置"
+        assert "secret.example" not in str(shown)
+        assert "ABC-DEF" not in str(shown)
+
+        bad_fleet = urllib.request.Request(
+            base + "/api/preview",
+            data=b'{"action":"fleet_add","params":{"name":"x","host":"-oProxyCommand=x"}}',
+            method="POST", headers=_web_headers(s))
+        try:
+            urllib.request.urlopen(bad_fleet)
+            assert False
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+        ok_fleet = urllib.request.Request(
+            base + "/api/preview",
+            data=b'{"action":"fleet_add","params":{"name":"bj-01","host":"1.2.3.4","user":"root","port":22}}',
+            method="POST", headers=_web_headers(s))
+        ticket = json_load(urllib.request.urlopen(ok_fleet).read())
+        apply = urllib.request.Request(
+            base + "/api/apply",
+            data=('{"confirm_id":"%s"}' % ticket["confirm_id"]).encode(),
+            method="POST", headers=_web_headers(s))
+        added = json_load(urllib.request.urlopen(apply).read())
+        assert added["ok"] is True
+        hosts = json_load(urllib.request.urlopen(urllib.request.Request(
+            base + "/api/fleet", headers={"X-Tuxmend-Token": "t"})).read())
+        assert hosts["hosts"][0]["name"] == "bj-01"
+    finally:
+        s.shutdown()
+
+
+def test_web_home_has_beginner_shortcuts():
+    html = lg._web_render_home(
+        {"level": "green", "score": 100, "grade": "A", "conclusion": "ok",
+         "counts": {"green": 1, "yellow": 0, "red": 0}, "checks": [], "time": "now"},
+        {"host": "h", "os": "os", "kernel": "k", "load": {},
+         "memory": {"used_percent": 1, "available": 1, "total": 2},
+         "disks": []},
+        [],
+    )
+    for label in ("一键体检", "一键清理", "一键打安全补丁", "一键加速优化"):
+        assert label in html
+    assert "保存配置" in html and "立即巡检" in html
+    assert "Asia/Shanghai" in html or "tz-select" in html
+
+
+def test_cli_060_help_and_dry_run(capsys):
+    assert lg.main(["tz"]) == 0
+    assert lg.main(["hostname"]) == 0
+    assert lg.main(["optimize", "--list"]) == 0
+    assert lg.main(["update"]) == 0
+    try:
+        lg.main(["mirror", "--help"])
+    except SystemExit as e:
+        assert e.code == 0
+    assert lg.VERSION == "0.6.0"
+
+
+def test_optimize_preview_survives_unreadable_root_state(tmp_path, monkeypatch):
+    locked = tmp_path / "var-lib-tuxmend"
+    locked.mkdir()
+    (locked / "state.json").write_text("{}", encoding="utf-8")
+    locked.chmod(0o700)
+    (locked / "state.json").chmod(0o600)
+    locked.chmod(0o000)
+    monkeypatch.setattr(lg, "STATE_DIR", locked)
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 1000)
+    try:
+        report = lg.optimize_report()
+        assert report["items"]
+        dry = lg.do_optimize(apply=False)
+        assert dry["applied"] is False
+        restore = lg.do_optimize_restore(apply=False)
+        assert restore.get("error") in (None, "")
+        listed = lg.main(["optimize", "--list"])
+        assert listed == 0
+    finally:
+        locked.chmod(0o700)
+
+
+def test_web_optimize_api_survives_unreadable_state(tmp_path, monkeypatch):
+    import threading
+    import urllib.request
+
+    locked = tmp_path / "root-state"
+    locked.mkdir()
+    locked.chmod(0o000)
+    monkeypatch.setattr(lg, "STATE_DIR", locked)
+    s = lg.make_web_server("127.0.0.1", 0, token="t")
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{s.server_address[1]}/api/optimize",
+            headers={"X-Tuxmend-Token": "t"})
+        body = json_load(urllib.request.urlopen(req).read())
+        assert "report" in body
+        assert body["report"]["items"]
+    finally:
+        s.shutdown()
+        locked.chmod(0o700)
+
+
+def test_empty_apt_lists_not_all_clear(monkeypatch):
+    monkeypatch.setattr(lg, "pkg_manager", lambda: "apt-get")
+    monkeypatch.setattr(lg, "_apt_lists_uninitialized", lambda: True)
+    assert lg.pending_updates() is None
+    pending, security, pkgs = lg._apt_pending()
+    assert pending is None and security is None and pkgs == []
+    check = lg.update_check()
+    assert check["apt_lists_ready"] is False
+    assert "软件源索引为空" in (check.get("note") or "")
+    dry = lg.do_update(apply=False)
+    assert "--apply" not in (dry.get("hint") or "")
+    assert "apt update" in (dry.get("hint") or "")
+    checks = []
+    lg._doctor_from_update(check, {}, checks)
+    assert checks[0]["level"] == "yellow"
+    assert "软件源索引为空" in checks[0]["detail"]
+    items = {i["item"]: i for i in lg.audit()["items"]}
+    assert items["待更新软件包"]["status"] != "ok"
+    assert "apt update" in items["待更新软件包"]["detail"]
+
+
+def test_update_dry_run_zero_pending_does_not_suggest_apply(monkeypatch):
+    monkeypatch.setattr(lg, "update_check", lambda: {
+        "pkg_manager": "apt-get", "pending_updates": 0, "security_updates": 0,
+        "pending_packages": [], "security_packages": [],
+        "pending_packages_sample": [], "note": "",
+        "reboot": {"required": False, "packages": [], "detail": "不需要重启"},
+        "kernel_running": "test", "lock": {"locked": False, "detail": "无锁"},
+        "disk_root": {"free": 10, "used_percent": 1, "total": 20, "path": "/"},
+        "disk_boot": None, "unattended_upgrade_installed": False,
+        "auto_update": {"enabled": True}, "apt_lists_ready": True,
+    })
+    dry = lg.do_update(apply=False)
+    assert "确认后" not in (dry.get("hint") or "")
+    assert "无需执行" in (dry.get("hint") or "")
+
+
+def test_nonsystemd_doctor_and_settings(monkeypatch):
+    monkeypatch.setattr(lg, "which", lambda name: name == "timedatectl")
+    monkeypatch.setattr(lg, "_systemd_running", lambda: False)
+    checks = []
+    lg._doctor_from_monitor({"systemd": False, "failed_services": [], "memory": {}, "load": {}}, checks)
+    systemd = next(c for c in checks if c["name"] == "systemd 服务")
+    assert "未运行 systemd" in systemd["detail"]
+    assert systemd["level"] != "green"
+    monkeypatch.setattr(lg, "run", lambda cmd, timeout=15: (1, "", "Failed to connect to bus"))
+    sync = lg._time_sync()
+    assert "timedatectl 已安装" in sync["detail"] or "未运行 systemd" in sync["detail"]
+    assert not (sync.get("fix_cmd") or "").startswith("sudo timedatectl")
+    tz = lg.do_timezone("Asia/Shanghai", apply=False)
+    assert any("systemd" in x for x in tz.get("plan") or [])
+    ntp = lg.do_ntp(True, apply=False)
+    assert ntp.get("unsupported") or any("systemd" in x for x in ntp.get("plan") or [])
+    host = lg.do_hostname("web-01", apply=False)
+    assert host["plan"]
+    monkeypatch.setattr(lg, "pkg_manager", lambda: "apt-get")
+    auto = lg.do_auto_update(True, apply=False)
+    assert auto.get("plan")
+    assert auto.get("unsupported") or any("systemd" in x for x in auto.get("plan") or [])
+
+
+def test_doctor_and_audit_surface_critical_ports(monkeypatch):
+    fake = {
+        "listening": [{"port": 2375, "proto": "tcp", "service": "docker",
+                       "risk_level": "high",
+                       "risk": "Docker 未加密 API 公网暴露"}],
+        "high_risk": [{"port": 2375, "proto": "tcp", "service": "docker",
+                       "risk_level": "high",
+                       "risk": "Docker 未加密 API 公网暴露"}],
+        "warnings": [],
+    }
+    monkeypatch.setattr(lg, "ports_report", lambda scan_host=None, port_spec=None: fake)
+    items = {i["item"]: i for i in lg.audit()["items"]}
+    assert "暴露端口" in items
+    assert items["暴露端口"]["status"] == "warn"
+    assert "2375" in items["暴露端口"]["detail"]
+    assert lg.audit()["score_label"] == "安全审计分"
+    doc = lg.doctor(
+        update={"pending_updates": 0, "security_updates": 0, "apt_lists_ready": True,
+                "auto_update": {"enabled": True},
+                "reboot": {"required": False}},
+        dns={"ok": True, "effective_nameservers": ["1.1.1.1"],
+             "resolution_tests": [{"ok": True}]},
+        disk={"level": "green", "conclusion": "ok", "findings": [], "suggestions": []},
+        monitor_data={"memory": {}, "load": {}, "disks": [], "systemd": True,
+                      "pending_updates": 0},
+        audit_data={"items": [], "score": 90},
+        ports_data=fake,
+    )
+    port_check = next(c for c in doc["checks"] if c["name"] == "暴露端口")
+    assert port_check["level"] == "red"
+    assert "2375" in port_check["detail"]
+    assert doc["score_label"] == "综合健康分"
+    assert doc["audit_score_label"] == "安全审计分"
+
+
+def test_mirror_probe_http_reason_and_set_preview(tmp_path, monkeypatch):
+    import urllib.error
+
+    def boom(req, timeout=5):
+        raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", hdrs=None, fp=None)
+
+    monkeypatch.setattr(lg.urllib.request, "urlopen", boom)
+    probe = lg._probe_url("https://example.invalid/Release", timeout=1)
+    assert probe["ok"] is False
+    assert probe["error"] == "HTTP 403"
+
+    sources = tmp_path / "sources.list"
+    sources.write_text("deb http://deb.debian.org/debian trixie main\n", encoding="utf-8")
+    sources_d = tmp_path / "sources.list.d"
+    sources_d.mkdir()
+    monkeypatch.setattr(lg, "_probe_url", lambda url, timeout=5: {
+        "ok": False, "ms": 12, "error": "HTTP 403", "url": url})
+    preview = lg.do_mirror_set("tuna", apply=False, sources_list=str(sources),
+                               sources_d=str(sources_d), family="debian")
+    plan = "\n".join(preview["plan"])
+    assert "deb.debian.org/debian" in plan
+    assert "mirrors.tuna.tsinghua.edu.cn/debian" in plan
+    assert "->" in plan
+    assert "不可达" in plan and "HTTP 403" in plan
+
+
+def test_filemax_preview_keeps_higher_value(monkeypatch):
+    monkeypatch.setattr(lg, "_read_sysctl", lambda key: {
+        "fs.file-max": "9223372036854775807",
+        "net.ipv4.tcp_fastopen": "1",
+        "vm.swappiness": "10",
+        "net.core.somaxconn": "1024",
+        "net.ipv4.tcp_congestion_control": "cubic",
+        "net.ipv4.tcp_available_congestion_control": "cubic",
+        "net.core.default_qdisc": "fq_codel",
+    }.get(key))
+    report = lg.optimize_report()
+    item = next(i for i in report["items"] if i.get("id") == "filemax")
+    assert "已达标，保持原值不变" in str(item["current"]) + str(item["recommended"]) + item["detail"]
+    assert "1048576" not in str(item["recommended"])
+    assert "tcp_fastopen=3" in str(item["recommended"])
+
+
+def test_logins_dns_autoupdate_hints(monkeypatch, capsys):
+    monkeypatch.setattr(lg, "which", lambda name: False)
+    monkeypatch.setattr(lg, "_login_source_status", lambda path: "denied")
+    report = lg.logins_report()
+    assert report["unreadable"] is True
+    assert report["note"] == "无权读取或无登录日志"
+    assert report["failed_total"] is None
+    lg.print_logins(report)
+    out = capsys.readouterr().out
+    assert "无权读取或无登录日志" in out
+    assert "0 次" not in out
+
+    checks = []
+    lg._doctor_from_dns({"ok": True, "effective_nameservers": ["1.1.1.1"],
+                         "resolution_tests": [{"ok": True, "domain": "example.com"}]},
+                        checks)
+    assert checks[0]["level"] == "green"
+    assert not checks[0].get("fix_cmd")
+
+    monkeypatch.setattr(lg, "update_check", lambda: {
+        "pkg_manager": "apt-get", "pending_updates": 0, "security_updates": 0,
+        "pending_packages": [], "note": "",
+        "reboot": {"required": False, "detail": "不需要重启"},
+        "kernel_running": "x", "lock": {"locked": False, "detail": "无锁"},
+        "disk_root": {"free": 10, "used_percent": 1},
+        "auto_update": {"enabled": False, "detail": "未开启"},
+        "apt_lists_ready": True, "unattended_upgrade_installed": False,
+        "disk_boot": None, "pending_packages_sample": [],
+    })
+    dry = lg.do_update(apply=False)
+    assert "update --auto on" in (dry.get("hint") or "")
+
+
+def test_output_polish_and_web_doctor_buttons(capsys, monkeypatch):
+    monkeypatch.setattr(lg, "which", lambda name: True)
+    lg.print_monitor({
+        "host": "h", "os": "os", "kernel": "k", "time": "now",
+        "load": {"load1": 0.123456789, "load5": 0.2, "load15": 0.3, "cpus": 2},
+        "memory": {"used_percent": 1, "available": 1, "total": 2},
+        "disks": [],
+        "listening": [{"port": 22, "proto": "tcp", "process": "sshd"}],
+        "failed_services": [], "failed_services_note": None,
+        "ssh_failed_logins_24h": 0, "pending_updates": 0,
+    })
+    out = capsys.readouterr().out
+    assert "0.12/0.20/0.30" in out
+    assert "监听端口：" in out
+    assert "22/tcp" in out
+    lg.print_update({
+        "check": {
+            "pkg_manager": "apt-get", "kernel_running": "k",
+            "pending_updates": 0, "security_updates": 0,
+            "pending_packages": [], "note": "",
+            "reboot": {"required": False, "detail": "不需要重启"},
+            "lock": {"locked": False, "detail": "无锁"},
+            "disk_root": {"free": None},
+            "auto_update": {"enabled": True, "detail": "已开启"},
+        },
+        "upgrade_all": False, "hint": None, "refused": False,
+        "blockers": [], "results": [], "applied": False,
+    })
+    out = capsys.readouterr().out
+    assert "无需重启" in out
+    assert "不需要：不需要重启" not in out
+    lg.print_service({"action": "status", "applied": False, "results": [],
+                      "status": {"systemd": False, "note": "未运行",
+                                 "units": [{"unit": "tuxmend-web.service",
+                                            "installed": False, "enabled": None,
+                                            "active": None}]}})
+    out = capsys.readouterr().out
+    assert "enabled=None" not in out
+    html = lg._web_render_home(
+        {"level": "yellow", "score": 80, "audit_score": 68, "grade": "B",
+         "conclusion": "x", "counts": {"green": 1, "yellow": 1, "red": 0},
+         "checks": [{"level": "yellow", "name": "系统更新",
+                     "detail": "3 个待更新", "fix_cmd": "sudo tuxmend update --apply"},
+                    {"level": "yellow", "name": "SSH 安全",
+                     "detail": "密码登录", "fix_cmd": "edit sshd_config"}],
+         "time": "now"},
+        {"host": "h", "os": "os", "kernel": "k", "load": {},
+         "memory": {"used_percent": 1, "available": 1, "total": 2}, "disks": []},
+        [],
+    )
+    assert "综合健康分" in html
+    assert "安全审计分" in html
+    assert 'data-action="update"' in html
+    assert "edit sshd_config" in html
+    assert "margin-left:8px" in html.replace(" ", "")
+    assert "label.inline" in html or "class=\"inline\"" in html
+
+
+def test_somaxconn_already_ok_keeps_value(monkeypatch):
+    monkeypatch.setattr(lg, "_read_sysctl", lambda key: {
+        "net.core.somaxconn": "4096",
+        "vm.swappiness": "10",
+        "fs.file-max": "9223372036854775807",
+        "net.ipv4.tcp_fastopen": "3",
+        "net.ipv4.tcp_congestion_control": "cubic",
+        "net.ipv4.tcp_available_congestion_control": "cubic",
+        "net.core.default_qdisc": "fq_codel",
+    }.get(key))
+    item = next(i for i in lg.optimize_report()["items"] if i.get("id") == "somaxconn")
+    assert item["status"] == "ok"
+    assert item["recommended"] == "已达标，保持原值不变"
+    assert "保持原值不变" in item["detail"]
+    html = lg._WEB_JS
+    assert "已达标，保持原值不变" in html
+    assert "当前未设置" in html
+    assert "当前 ?" not in html
+
+
+def test_update_preview_handles_none_counts(monkeypatch):
+    monkeypatch.setattr(lg, "do_update", lambda apply=False, upgrade_all=False: {
+        "applied": False,
+        "check": {"pending_updates": None, "security_updates": None,
+                  "pending_packages": [], "apt_lists_ready": False},
+        "hint": "软件源索引为空，尚未更新缓存，请先执行 apt update",
+    })
+    preview = lg._web_preview_action("update")
+    assert "None" not in preview["plain"]
+    assert "未知（软件源索引为空，请先执行 apt update）" in preview["plain"]
+    preview_all = lg._web_preview_action("update_all")
+    assert "None" not in preview_all["plain"]
+    assert "apt update" in preview_all["plain"]
+
+
+def test_web_hides_inapplicable_doctor_actions(monkeypatch):
+    monkeypatch.setattr(lg, "_systemd_running", lambda: False)
+    assert lg._web_safe_actions_for_check({
+        "name": "时间同步", "level": "yellow",
+        "detail": "timedatectl 已安装，但当前环境未运行 systemd/D-Bus，无法对时",
+    }) is None
+    assert lg._web_safe_actions_for_check({
+        "name": "其他安全巡检", "level": "yellow",
+        "detail": "自动安全更新：未开启",
+    }) is None
+    assert lg._web_safe_actions_for_check({
+        "name": "系统更新", "level": "yellow",
+        "detail": "软件源索引为空，尚未更新缓存，请先执行 apt update",
+    }) is None
+    html = lg._web_render_home(
+        {"level": "yellow", "score": 70, "audit_score": 60, "grade": "C",
+         "conclusion": "x", "counts": {"green": 0, "yellow": 1, "red": 0},
+         "checks": [{"level": "yellow", "name": "系统更新",
+                     "detail": "软件源索引为空，尚未更新缓存，请先执行 apt update",
+                     "fix_cmd": "sudo apt-get update"}],
+         "time": "now"},
+        {"host": "h", "os": "os", "kernel": "k", "load": {},
+         "memory": {}, "disks": []},
+        [],
+    )
+    assert "需先 apt update" in html
+    doctor_html = html.split('data-panel="doctor"', 1)[1].split("</section>", 1)[0]
+    assert 'data-action="update"' not in doctor_html
+
+
+def test_mirror_api_includes_failure_reason(monkeypatch):
+    import threading
+    import urllib.request
+
+    monkeypatch.setattr(lg, "mirror_test", lambda timeout=5, family=None: {
+        "family": "debian",
+        "recommended": None,
+        "results": [{"name": "tuna", "ok": False, "ms": 2571,
+                     "error": "HTTP 403", "url": "https://example.invalid/Release"}],
+        "error": "所有镜像都测不通，先检查网络",
+    })
+    s = lg.make_web_server("127.0.0.1", 0, token="t")
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{s.server_address[1]}/api/mirror?test=1",
+            headers={"X-Tuxmend-Token": "t"})
+        body = json_load(urllib.request.urlopen(req).read())
+        assert body["results"][0]["error"] == "HTTP 403"
+        assert "x.error" in lg._WEB_JS
+        assert "HTTP " in lg._WEB_JS
+    finally:
+        s.shutdown()

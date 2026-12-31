@@ -11,7 +11,7 @@ You just got a VPS, and the next step is a pile of half-remembered commands. **t
 
 It is a single Python 3 script with no third-party packages. Use it to inspect a new box, review updates, DNS, disks, and listening ports, open a local operations panel with two-step confirmation, or check several machines you already own over SSH.
 
-> After install the command is `tuxmend`; the script file is still `linux_guardian.py`. Current version: **0.5.0**. Repository: <https://github.com/vplkos/tuxmend>.
+> After install the command is `tuxmend`; the script file is still `linux_guardian.py`. Current version: **0.6.0**. Repository: <https://github.com/vplkos/tuxmend>.
 
 ## Quick Start
 
@@ -34,15 +34,15 @@ tuxmend doctor
 
 ## What it looks like
 
-**Web operations panel** (`tuxmend web`): v0.5.0 asks for two-step confirmation by default—preview the dry-run plan, then confirm before applying. Pass `--readonly` for a view-only mode.
+**Web operations panel** (`tuxmend web`): v0.6.0 adds one-click checkup, clean, security patches, and optimize actions, with two-step confirmation by default—preview the dry-run plan, then confirm before applying. Pass `--readonly` for a view-only mode.
 
-![tuxmend v0.5.0 operations panel](docs/web-panel.svg)
+![tuxmend v0.6.0 operations panel](docs/web-panel.svg)
 
-**One-shot terminal checkup** (`tuxmend doctor`): red/yellow/green results, a score, login and brute-force findings, update and reboot reminders, and copyable next commands.
+**One-shot terminal checkup** (`tuxmend doctor`): overall health score, security audit score, red/yellow/green results, login and brute-force findings, update and reboot reminders, and copyable next commands.
 
 ![tuxmend doctor checkup](docs/doctor.svg)
 
-> Both figures follow the v0.5.0 panel layout and doctor output. The example VPS has exhausted memory, 163 pending security updates, SSH password login still enabled, and brute-force sources. tuxmend puts those hidden problems in front of you and tells you what to type next.
+> Both figures follow the v0.6.0 panel layout and doctor output. The example VPS has exhausted memory, 163 pending security updates, SSH password login still enabled, and brute-force sources. tuxmend puts those hidden problems in front of you and tells you what to type next.
 
 ---
 
@@ -50,7 +50,7 @@ tuxmend doctor
 
 - **Not antivirus.** tuxmend helps with bootstrap, inspection, and hardening. It does not detect malware and does not replace backups, EDR, or ordinary operations work.
 - **A clean report is not a guarantee.** A good score only means the checks that ran did not find an obvious problem.
-- **Dry-run by default.** Commands that change the system (`init`, `clean`, `update`, `dns`, `optimize`, `service`, `uninstall`) only print a plan unless you pass `--apply`.
+- **Dry-run by default.** Commands that change the system (`init`, `clean`, `update`, `dns`, `optimize`, `mirror`, `tz`, `hostname`, `service`, `uninstall`) only print a plan unless you pass `--apply`.
 - **Backups before edits.** Config changes are backed up with a timestamp, but you should still keep your own backups and a console/VNC path in case you lock yourself out.
 - **Scan only machines you own or are authorized to test.** `ports --scan` is not a license to probe other people's systems.
 - **Cloud security groups stay your responsibility.** `sg` prints console steps for Aliyun, Tencent Cloud, Huawei Cloud, AWS, and Oracle. It never logs into a cloud account or changes rules for you. Do not expose SSH, MySQL, Redis, or similar ports to `0.0.0.0/0`.
@@ -66,22 +66,25 @@ Every subcommand accepts `--json` except `web`, which starts the dashboard inste
 | Command | What it does | Common flags |
 |---|---|---|
 | `init` | New-machine plan: refresh packages, run the `update` safety gate, install baseline tools, set timezone/NTP, open SSH on the host firewall, and remind you to harden SSH | `--apply` `--json` |
-| `clean` | Estimate reclaimable space, then clear package-manager caches and vacuum systemd journals older than 7 days | `--apply` `--json` |
+| `clean` | Estimate reclaimable space, then clear package-manager caches and vacuum systemd journals older than 7 days. If Docker is available, also preview dangling images and build cache | `--apply` `--docker` `--json` |
 | `monitor` | Load, memory, disks, listening ports, failed services, SSH login failures, pending updates | `--json` |
 | `audit` | Score SSH root/password login, firewall, fail2ban, automatic updates, and disk pressure | `--json` |
 | `check` | `monitor` + `audit` | `--json` |
-| `update` | Show pending/security updates, reboot state, locks, and free disk. `--apply` installs security updates only, refuses unsafe conditions, and **never reboots** | `--apply` `--json` |
+| `update` | Show pending packages, security updates, reboot state, locks, and free disk. Default `--apply` installs security updates only; `--all` upgrades everything. Can toggle automatic security updates. **Never reboots** | `--apply` `--all` `--auto on/off` `--json` |
 | `dns` | Test resolvers and flag the Tailscale / `100.64.0.0/10` DNS trap | `--apply` `--servers` `--json` |
 | `disk` | Capacity, inodes, journals, package caches, Docker usage, large directories, SMART. Reports only | `--json` |
 | `doctor` | One-shot red/yellow/green checkup with copyable next commands | `--json` `--notify` |
 | `logins` | Successful login sources and SSH brute-force detection, read-only | `--json` |
 | `startup` | Enabled-service inventory and disable suggestions; core units cannot be disabled | `disable` / `enable`, `--apply` `--json` |
 | `notify` | Alert delivery over Webhook / Telegram / WeCom | `show` / `set` / `test` |
-| `web` | Local operations panel, default `127.0.0.1:8765` + token; `--readonly` restores view-only mode | `--host` `--port` `--token` `--readonly` `--show-token` |
+| `web` | Beginner operations panel with shortcut buttons, notify/fleet forms, timezone/hostname, and mirror switching. Default `127.0.0.1:8765` + token; `--readonly` restores view-only mode | `--host` `--port` `--token` `--readonly` `--show-token` |
 | `fleet` | Check machines you own over SSH keys | `list` / `add` / `remove` / `check`, `--name` `--host` `--user` `--port` `--identity` `--config` `--json` |
 | `ports` | Inspect local listeners; optionally scan a host you own | `--scan` `--ports` `--i-own-it` `--json` |
 | `sg` | Cloud security-group walkthrough. Without `--port`, prints general rules only | `--provider` `--port` `--proto` `--source` `--json` |
-| `optimize` | Reversible tuning for swappiness, somaxconn, BBR, and fstrim; `--restore` puts the saved values back | `--apply` `--restore` `--json` |
+| `optimize` | Reversible tuning for swappiness, somaxconn, BBR, fstrim, journald size, file descriptors, and small-memory swap; `--restore` puts saved values back | `--apply` `--restore` `--only` `--list` `--json` |
+| `mirror` | Speed-test and switch the distro main mirror (official / TUNA / USTC / Aliyun / Tencent). Failed refresh rolls back | `test` / `set`, `--apply` `--json` |
+| `tz` | Show or set the timezone and toggle NTP | `set` / `ntp`, `--apply` `--json` |
+| `hostname` | Show or change the hostname after RFC 1123 checks | `set`, `--apply` `--json` |
 | `service` | Optional systemd units: local dashboard + daily checkup | `install` / `status` / `uninstall`, `--apply` `--json` |
 | `uninstall` | Remove tuxmend-managed files, restore optimize changes, and list what is left untouched | `--apply` `--keep-config` `--json` |
 
@@ -118,8 +121,10 @@ sudo tuxmend clean --apply
 ```
 
 - Runs `apt-get clean` or `dnf/yum clean all`, plus `journalctl --vacuum-time=7d`.
+- If `docker` is installed and the daemon answers, the preview also lists reclaimable build cache and dangling images.
 - Does **not** run `autoremove`. Review `apt-get -s autoremove` yourself first.
 - Does **not** wipe `~/.cache`.
+- Does **not** delete Docker data by default. `--docker` or a separate panel confirmation runs `docker builder prune` and `docker image prune` only. Running containers and volumes stay untouched.
 - `--apply` requires root.
 
 ### `update`
@@ -129,10 +134,12 @@ tuxmend update
 sudo tuxmend update --apply
 ```
 
-- Read-only mode reports pending updates, security updates, reboot state, package-manager locks, and free space on `/` and `/boot`.
+- Read-only mode reports pending updates, security updates, the package list, reboot state, package-manager locks, free space on `/` and `/boot`, and automatic-update status.
 - `--apply` requires root, enough free disk, and no package manager already running.
-- apt: `apt-get update`, then `unattended-upgrade`. The run is refused if `unattended-upgrades` is missing, automatic reboot is enabled, or Allowed-Origins includes a non-security source.
-- dnf/yum: `upgrade --security -y`.
+- The default is security updates only. A full system upgrade needs explicit `--all` and warns that services may restart briefly.
+- apt: uses `unattended-upgrade` when it is installed and configured safely; otherwise falls back to noninteractive `apt-get` with `DEBIAN_FRONTEND=noninteractive` and `--force-confdef --force-confold`. Automatic reboot still causes a refusal.
+- dnf/yum: `upgrade --security -y` by default; `--all` runs a full `upgrade -y`.
+- `tuxmend update --auto on/off` toggles periodic security updates (`unattended-upgrades` / `dnf-automatic` / a systemd timer) and stays in dry-run until `--apply`.
 - pacman: **never upgraded automatically**. Run `pacman -Syu` yourself.
 - **Never reboots the machine.**
 
@@ -160,7 +167,9 @@ tuxmend web --show-token
 
 - Binds to `127.0.0.1:8765` by default. Use an SSH tunnel or a private network if you need to view it remotely.
 - **A token is always required.** If you omit `--token`, tuxmend reads or creates a local token file: `~/.config/tuxmend/web.token` for a normal user, `/var/lib/tuxmend/web.token` for root, mode `0600`. The token is never written into the systemd unit or process command line. `--show-token` prints the saved value.
-- By default this is an operations panel with two-step confirmation: preview the dry-run plan, then confirm before `--apply`. It can clean caches, install security updates, apply or restore optimize changes, disable or re-enable non-core startup units, and refresh fleet checks.
+- The home page keeps the health score on top, then shows four beginner buttons: checkup, clean, security patches, and optimize. Each click opens a plain-language preview before anything runs.
+- By default this is an operations panel with two-step confirmation: preview the dry-run plan, then confirm before `--apply`. It can clean caches, install security or full updates, apply or restore optimize changes, switch mirrors, change timezone/NTP/hostname, save notify/fleet forms, disable or re-enable non-core startup units, and refresh fleet checks.
+- Notify and fleet can be filled in on the page. Secrets are shown only as configured, never echoed back.
 - Every POST write checks same-origin Host/Origin and a CSRF token, so a malicious page in the local browser cannot trigger actions.
 - `--readonly` restores view-only mode: write APIs return 405 and action buttons are hidden.
 - A non-root session can preview plans; applying changes requires `sudo tuxmend web`.
@@ -210,9 +219,12 @@ tuxmend optimize
 sudo tuxmend optimize --apply
 ```
 
-- Only four reversible items: `vm.swappiness=10`, `net.core.somaxconn=1024`, BBR+fq when the kernel already supports it, and `fstrim.timer`.
+- The original four items remain: `vm.swappiness=10`, `net.core.somaxconn=1024`, BBR+fq when the kernel already supports it, and `fstrim.timer`.
+- Three more reversible items: journald `SystemMaxUse=200M` in `/etc/systemd/journald.conf.d/99-tuxmend.conf`, `fs.file-max` plus `net.ipv4.tcp_fastopen`, and a marked 1G/2G swapfile (`0600`, `# tuxmend-swap`) when memory is small and swap is missing.
+- `--list` shows every item, `--only swappiness,journald` applies a subset, and `--restore` puts saved values back.
 - Original values are stored in `/var/lib/tuxmend/state.json`. Persistence goes to `/etc/sysctl.d/99-tuxmend.conf`.
 - An existing file that is not managed by tuxmend, or a symlink, is not overwritten.
+- OpenVZ, LXC, Docker, and filesystems such as Btrfs refuse swapfile creation with a clear reason. Restore and uninstall remove only the marked swapfile that tuxmend created.
 - CPU governors, transparent huge pages, fstab, and broad kernel tuning are left alone.
 
 ### `service`
@@ -280,6 +292,35 @@ tuxmend check --notify
 - `notify show` reports that a channel is configured and never prints secrets.
 - `doctor --notify` / `check --notify` send a summary when a red finding is present.
 
+### `mirror`
+
+```bash
+tuxmend mirror test
+tuxmend mirror set tuna
+sudo tuxmend mirror set tuna --apply
+```
+
+- Built-in choices: official, TUNA, USTC, Aliyun, and Tencent Cloud. `test` measures HTTP/HTTPS reachability and latency with the standard library, then recommends the fastest reachable mirror.
+- Only the distro main source is rewritten. Docker, Nginx, NodeSource, and other third-party sources stay untouched.
+- Supports classic `/etc/apt/sources.list` and DEB822 `ubuntu.sources` / `debian.sources`. On RHEL/Rocky/Alma only the main repo files are considered.
+- The current files are backed up and written atomically. After the switch tuxmend refreshes the index (`apt-get update` / `dnf makecache`) and rolls back automatically if that fails.
+
+### `tz` / `hostname`
+
+```bash
+tuxmend tz
+tuxmend tz set Asia/Shanghai
+sudo tuxmend tz set Asia/Shanghai --apply
+sudo tuxmend tz ntp on --apply
+tuxmend hostname
+tuxmend hostname set web-01
+sudo tuxmend hostname set web-01 --apply
+```
+
+- Common timezones include `Asia/Shanghai`, `Asia/Tokyo`, `Asia/Hong_Kong`, `Asia/Singapore`, `UTC`, `America/Los_Angeles`, and `Europe/London`.
+- Timezone and hostname values are validated to block path tricks and command injection. Hostnames must match RFC 1123.
+- The panel settings card can pick a timezone, enable NTP, and change the hostname, still with preview then confirm.
+
 ### Other read-only commands
 
 ```bash
@@ -298,7 +339,7 @@ tuxmend doctor --json
 - **Backup before edit.** `sshd_config`, `resolv.conf`, and optimize drop-in files are copied aside with a timestamp.
 - **Do not lock yourself out.** SSH password login is never turned off automatically. Host firewalls are enabled only after the detected SSH ports are allowed.
 - **The dashboard is not left open.** `web` binds to `127.0.0.1:8765` by default and always requires a token. Writes need two-step confirmation; pass `--readonly` for a view-only panel.
-- **Updates never reboot the box.** `update --apply` installs security updates only.
+- **Updates never reboot the box.** The default installs security updates only; a full upgrade needs `--all`.
 - **Standard library only.** Copy the script and run it with Python 3.
 
 ## Scheduled checks
@@ -314,7 +355,7 @@ Or install the optional timer with `sudo tuxmend service install --apply`.
 ## FAQ
 
 **Do I need root?**  
-Read-only commands can run as a normal user. `--apply` for `init`, `clean`, `update`, `dns`, and `optimize`, plus systemd install/uninstall and removal of system paths, need `sudo`.
+Read-only commands can run as a normal user. `--apply` for `init`, `clean`, `update`, `dns`, `optimize`, `mirror`, `tz`, and `hostname`, plus systemd install/uninstall and removal of system paths, need `sudo`.
 
 **Why doesn't `clean` wipe `~/.cache` or run autoremove?**  
 User caches often contain application data, and autoremove can remove packages you still need. Both stay manual.
@@ -353,6 +394,8 @@ When the process is not root, `ss`/`ufw` is missing, or systemd is not running, 
 - [x] Boot-time service inventory and disable suggestions
 - [x] Web panel (two-step confirmation by default, `--readonly` available)
 - [x] fleet / ports / sg
+- [x] Panel shortcuts, notify/fleet forms, timezone/hostname, mirror speed-test
+- [x] Security vs full updates, automatic security-update toggle, per-item optimize and swap guards, Docker clean preview
 
 ## License
 
