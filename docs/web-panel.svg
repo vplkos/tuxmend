@@ -32,8 +32,8 @@
     <path d="M64 76L73 84L90 61" stroke="#F8FAFC" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
   <text font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif" class="ui" x="104" y="128" font-size="28" font-weight="700" fill="#1c2733">tuxmend 安全操作面板</text>
-  <rect x="400" y="106" width="88" height="28" rx="8" fill="#1c2733"/>
-  <text font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif" class="ui" x="416" y="126" font-size="15" fill="#ffffff">v0.7.0</text>
+  <rect x="422" y="106" width="88" height="28" rx="8" fill="#1c2733"/>
+  <text font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif" class="ui" x="438" y="126" font-size="15" fill="#ffffff">v0.7.0</text>
   <text font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif" class="ui" x="56" y="158" font-size="15" fill="#5b6b7a">Ubuntu 24.04 LTS · 默认只监听本机 · 写操作需两步确认 · 当前分类：安全防护</text>
 
   <rect x="56" y="176" width="148" height="36" rx="8" fill="#ffffff" stroke="#dde4ea"/>
