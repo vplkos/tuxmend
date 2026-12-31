@@ -389,6 +389,7 @@ tuxmend ssh
 tuxmend ssh keys --user ubuntu
 sudo tuxmend ssh add-key "ssh-ed25519 AAAA... comment" --user ubuntu --apply
 sudo tuxmend ssh harden --disable-password --root prohibit-password --apply
+sudo tmd ssh harden --port 2222 --disable-password --apply
 sudo tuxmend ssh restore --apply
 ```
 

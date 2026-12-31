@@ -2101,3 +2101,147 @@ def test_cli_ssh_security_forward_swap_help():
     assert "fail2ban" in lg.security_status()
     assert "ipv4" in lg.forward_status()
     assert "ours" in lg.swap_status()
+
+
+def test_authorized_keys_preserve_options_and_comments(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    ssh_dir = home / ".ssh"
+    ssh_dir.mkdir(parents=True)
+    key1 = _ed25519_pubkey("first", b"\x11")
+    key2 = _ed25519_pubkey("second", b"\x22")
+    restricted = 'from="192.0.2.10",no-port-forwarding ' + key1
+    auth = ssh_dir / "authorized_keys"
+    auth.write_text("# comment\n\n" + restricted + "\n", encoding="utf-8")
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    added = lg.ssh_key_add(key2, user="root", apply=True, home=str(home),
+                           backup_dir=str(tmp_path / "key-bak"))
+    assert added["applied"] is True
+    text = auth.read_text(encoding="utf-8")
+    assert "# comment" in text
+    assert 'from="192.0.2.10",no-port-forwarding' in text
+    assert key2.split()[1] in text
+    removed = lg.ssh_key_remove("2", user="root", force=True, apply=True,
+                                home=str(home), backup_dir=str(tmp_path / "key-bak"),
+                                config_path=str(tmp_path / "missing_sshd"))
+    assert removed["applied"] is True
+    text = auth.read_text(encoding="utf-8")
+    assert "# comment" in text
+    assert restricted in text
+    assert key2.split()[1] not in text
+
+
+def test_ssh_restore_ignores_key_backups(tmp_path, monkeypatch):
+    cfg = tmp_path / "sshd_config"
+    cfg.write_text("X11Forwarding yes\n", encoding="utf-8")
+    home = tmp_path / "home"
+    home.mkdir()
+    bak = tmp_path / "ssh-backups"
+    key_bak = tmp_path / "ssh-key-backups"
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(lg, "which", lambda name: name == "sshd")
+    monkeypatch.setattr(lg, "_ssh_live", lambda config_path=None: False)
+    monkeypatch.setattr(lg, "_ssh_sudo_users", lambda: ["ubuntu"])
+    monkeypatch.setattr(lg, "run", lambda cmd, timeout=15: (0, "", ""))
+    hardened = lg.ssh_harden(x11_forwarding=False, apply=True, config_path=str(cfg),
+                             backup_dir=str(bak), home=str(home),
+                             socket_dropin=str(tmp_path / "sock.conf"))
+    assert hardened["applied"] is True
+    lg.ssh_key_add(_ed25519_pubkey(), user="root", apply=True, home=str(home),
+                   backup_dir=str(key_bak))
+    restored = lg.ssh_restore(apply=True, backup_dir=str(bak), config_path=str(cfg),
+                              socket_dropin=str(tmp_path / "sock.conf"))
+    assert restored["applied"] is True
+    assert "X11Forwarding yes" in cfg.read_text(encoding="utf-8")
+
+
+def test_security_net_keeps_first_originals_and_scoped_sysctl(tmp_path, monkeypatch):
+    target = tmp_path / "99-tuxmend-security.conf"
+    state = tmp_path / "security-sysctl.json"
+    calls = []
+    values = {k: "0" for k in lg.SECURITY_NET_SYSCTL}
+
+    def fake_read(key):
+        return values.get(key, "0")
+
+    def fake_run(cmd, timeout=15):
+        calls.append(cmd)
+        return 0, "ok", ""
+
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(lg, "_read_sysctl", fake_read)
+    monkeypatch.setattr(lg, "run", fake_run)
+    first = lg.security_harden_network(apply=True, sysctl_file=str(target),
+                                       state_file=str(state))
+    assert first["applied"] is True
+    assert ["sysctl", "-p", str(target)] in calls
+    assert ["sysctl", "--system"] not in calls
+    values["net.ipv4.tcp_syncookies"] = "1"
+    second = lg.security_harden_network(apply=True, sysctl_file=str(target),
+                                        state_file=str(state))
+    assert second["applied"] is True
+    saved = __import__("json").loads(state.read_text(encoding="utf-8"))
+    assert saved["originals"]["net.ipv4.tcp_syncookies"] == "0"
+
+
+def test_uninstall_restores_security_sysctl(tmp_path, monkeypatch):
+    target = tmp_path / "99-tuxmend-security.conf"
+    state = tmp_path / "security-sysctl.json"
+    target.write_text(lg.MANAGED_MARKER + "\nnet.ipv4.tcp_syncookies = 1\n",
+                      encoding="utf-8")
+    state.write_text('{"originals": {"net.ipv4.tcp_syncookies": "0"}}', encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(lg, "_systemd_running", lambda: False)
+    monkeypatch.setattr(lg, "run", lambda cmd, timeout=15: calls.append(cmd) or (0, "", ""))
+    home = tmp_path / "home"
+    (home / ".config" / "tuxmend").mkdir(parents=True)
+    unit_dir = tmp_path / "units"
+    unit_dir.mkdir()
+    binary = tmp_path / "tuxmend"
+    binary.write_text("# tuxmend（Linux 安全管家）\n", encoding="utf-8")
+    result = lg.do_uninstall(
+        apply=True, home=str(home), binary=str(binary), unit_dir=str(unit_dir),
+        sysctl_file=str(tmp_path / "opt.conf"), state_dir=str(tmp_path / "state"),
+        log_file=str(tmp_path / "log"),
+        security_sysctl_file=str(target), security_state_file=str(state))
+    assert ["sysctl", "-w", "net.ipv4.tcp_syncookies=0"] in calls
+    assert result["results"]
+
+
+def test_ssh_status_missing_openssh(tmp_path):
+    status = lg.ssh_status(user="root", config_path=str(tmp_path / "no-sshd"),
+                           home=str(tmp_path))
+    assert status["installed"] is False
+    assert status["detail"] == "未安装 OpenSSH 服务"
+    assert status["risk_warnings"] == []
+    assert "missing" not in str(status.get("config_error"))
+
+
+def test_dropin_mode_preserved_on_harden(tmp_path, monkeypatch):
+    cfg = tmp_path / "sshd_config"
+    dropin_dir = tmp_path / "sshd_config.d"
+    dropin_dir.mkdir()
+    cfg.write_text("Include sshd_config.d/*.conf\n", encoding="utf-8")
+    dropin = dropin_dir / "50-cloud.conf"
+    dropin.write_text("PasswordAuthentication yes\n", encoding="utf-8")
+    dropin.chmod(0o600)
+    monkeypatch.setattr(lg, "which", lambda name: False)
+    lg.apply_sshd_settings(cfg, {"passwordauthentication": "no"})
+    assert oct(dropin.stat().st_mode & 0o777) == "0o600"
+
+
+def test_web_ssh_form_labels_and_empty_keys():
+    html = lg._web_render_home(
+        {"level": "green", "score": 100, "audit_score": 100, "grade": "A",
+         "conclusion": "ok", "counts": {"green": 1, "yellow": 0, "red": 0},
+         "checks": [], "time": "now"},
+        {"host": "h", "os": "os", "kernel": "k", "load": {},
+         "memory": {}, "disks": []},
+        [],
+    )
+    assert 'for="ssh-port"' in html
+    assert 'for="ssh-user"' in html
+    assert 'id="ssh-preview"' in html and 'class="btn ghost" id="ssh-preview"' in html
+    assert "当前用户还没有配置公钥" in lg._WEB_JS
+    assert "/api/ssh/status?user=" in lg._WEB_JS
+    assert "gap:14px" in html.replace(" ", "")

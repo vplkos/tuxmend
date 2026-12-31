@@ -467,6 +467,7 @@ def _ssh_config_port(active, config_path="/etc/ssh/sshd_config"):
 
 # ================= SSH 加固 / 常见安全防护 / 路由转发 =================
 SSH_BACKUP_DIR = Path("/var/lib/tuxmend/ssh-backups")
+SSH_KEY_BACKUP_DIR = Path("/var/lib/tuxmend/ssh-key-backups")
 SSH_CONFIG_PATH = Path("/etc/ssh/sshd_config")
 SSH_SOCKET_DROPIN = Path("/etc/systemd/system/ssh.socket.d/99-tuxmend-port.conf")
 SECURITY_SYSCTL_FILE = Path("/etc/sysctl.d/99-tuxmend-security.conf")
@@ -476,6 +477,8 @@ BBR_MODULES_FILE = Path("/etc/modules-load.d/tuxmend-bbr.conf")
 NOFILE_LIMITS_FILE = Path("/etc/security/limits.d/99-tuxmend-nofile.conf")
 NOFILE_SYSTEMD_FILE = Path("/etc/systemd/system.conf.d/99-tuxmend-nofile.conf")
 SECURITY_SYSCTL_STATE = Path("/var/lib/tuxmend/security-sysctl.json")
+FORWARD_SYSCTL_STATE = Path("/var/lib/tuxmend/forward-sysctl.json")
+_SSH_SKIP_LOGIN_NAMES = {"sync", "halt", "shutdown", "nova"}
 _SSH_MANAGED_BEGIN = "# BEGIN tuxmend ssh hardening"
 _SSH_MANAGED_END = "# END tuxmend ssh hardening"
 _SSH_KEY_TYPES = (
@@ -594,12 +597,38 @@ def _ssh_login_users():
         shell = ent.pw_shell or ""
         if shell in _NOLOGIN_SHELLS or shell.endswith("nologin") or shell.endswith("false"):
             continue
-        if ent.pw_uid < 0:
+        if ent.pw_name in _SSH_SKIP_LOGIN_NAMES:
+            continue
+        if ent.pw_name != "root" and ent.pw_uid < 1000:
             continue
         users.append({"name": ent.pw_name, "uid": ent.pw_uid,
                       "home": ent.pw_dir, "shell": shell})
     users.sort(key=lambda x: (x["uid"] != 0, x["name"]))
     return users
+
+
+def _unique_stamp():
+    return time.strftime("%Y%m%d-%H%M%S-%f")
+
+
+def _file_mode(path, default=0o644):
+    try:
+        p = Path(path)
+        if p.exists() and not p.is_symlink():
+            return stat.S_IMODE(p.stat().st_mode)
+    except OSError:
+        pass
+    return default
+
+
+def _ssh_read_auth_lines(path):
+    p = Path(path)
+    try:
+        if not p.exists() or p.is_symlink() or not p.is_file():
+            return []
+        return p.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return []
 
 
 def _ssh_parse_authorized_keys(path):
@@ -612,11 +641,10 @@ def _ssh_parse_authorized_keys(path):
     except OSError:
         return keys
     idx = 0
-    for raw in text.splitlines():
+    for line_no, raw in enumerate(text.splitlines()):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        candidate = line
         tokens = line.split()
         type_at = next((i for i, tok in enumerate(tokens) if tok in _SSH_KEY_TYPES), None)
         if type_at is None:
@@ -628,6 +656,8 @@ def _ssh_parse_authorized_keys(path):
             continue
         idx += 1
         parsed["index"] = idx
+        parsed["line_no"] = line_no
+        parsed["raw"] = raw
         keys.append(parsed)
     return keys
 
@@ -726,11 +756,12 @@ def _ssh_list_backups(backup_dir=None):
             continue
         meta = {}
         meta_path = child / "meta.json"
-        if meta_path.is_file():
-            try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                meta = {}
+        if not meta_path.is_file():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
         items.append({"id": child.name, "path": str(child),
                       "created": meta.get("created") or child.name,
                       "files": meta.get("files") or []})
@@ -773,6 +804,30 @@ def ssh_status(user=None, config_path=None, backup_dir=None, home=None):
     """只读：生效 SSH 配置、端口、密钥、备份与风险提示。"""
     target = _ssh_target_user(user)
     cfg = str(config_path or SSH_CONFIG_PATH)
+    if not Path(cfg).exists():
+        try:
+            home_dir = _ssh_user_home(target, home)
+            keys = _ssh_parse_authorized_keys(home_dir / ".ssh" / "authorized_keys")
+        except (ValueError, OSError):
+            keys = []
+        return {
+            "installed": False,
+            "user": target,
+            "users": _ssh_login_users(),
+            "service": None,
+            "socket": {"unit": None, "enabled": False, "active": False, "listen": []},
+            "ports": [],
+            "port": None,
+            "settings": {},
+            "keys": keys,
+            "key_count": len(keys),
+            "permissions": {},
+            "backups": _ssh_list_backups(backup_dir),
+            "risk_warnings": [],
+            "config_error": None,
+            "detail": "未安装 OpenSSH 服务",
+            "sudo_users": _ssh_sudo_users(),
+        }
     active, err = _sshd_effective_settings(cfg)
     sock = _ssh_socket_info() if _ssh_live(cfg) else {
         "unit": None, "enabled": False, "active": False, "listen": []}
@@ -808,6 +863,8 @@ def ssh_status(user=None, config_path=None, backup_dir=None, home=None):
     if err:
         warnings.append("读不到完整 SSH 配置：" + str(err))
     return {
+        "installed": True,
+        "detail": "已安装 OpenSSH 服务",
         "user": target,
         "users": _ssh_login_users(),
         "service": _ssh_service_unit() if _ssh_live(cfg) else "ssh",
@@ -840,7 +897,9 @@ def _ssh_write_authorized_keys(auth_path, lines, uid, gid):
     path = Path(auth_path)
     if path.is_symlink():
         raise OSError(f"{path} 是符号链接，拒绝写入")
-    text = "".join(ln.rstrip() + "\n" for ln in lines)
+    text = "\n".join(lines)
+    if lines:
+        text += "\n"
     _atomic_write(path, text, mode=0o600)
     os.chmod(path, 0o600)
     try:
@@ -891,13 +950,12 @@ def ssh_key_add(pubkey, user=None, apply=False, home=None, backup_dir=None):
             if os.getuid() == 0:
                 raise
         if auth_path.exists() and not dup:
-            bak_root = _ssh_backup_root(backup_dir)
+            bak_root = Path(backup_dir or SSH_KEY_BACKUP_DIR)
             bak_root.mkdir(parents=True, exist_ok=True)
-            stamp = time.strftime("%Y%m%d%H%M%S")
-            bundle = bak_root / stamp
-            bundle.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(auth_path, bundle / f"authorized_keys.{target}")
-        lines = [k["line"] for k in existing]
+            stamp = _unique_stamp()
+            dest = bak_root / f"authorized_keys.{target}.{stamp}"
+            shutil.copy2(auth_path, dest)
+        lines = _ssh_read_auth_lines(auth_path)
         if not dup:
             lines.append(parsed["line"])
         _ssh_write_authorized_keys(auth_path, lines, uid, gid)
@@ -961,13 +1019,15 @@ def ssh_key_remove(selector, user=None, force=False, apply=False, home=None,
         uid, gid = os.geteuid(), os.getegid()
     try:
         if auth_path.exists():
-            bak_root = _ssh_backup_root(backup_dir)
+            bak_root = Path(backup_dir or SSH_KEY_BACKUP_DIR)
             bak_root.mkdir(parents=True, exist_ok=True)
-            stamp = time.strftime("%Y%m%d%H%M%S")
-            bundle = bak_root / stamp
-            bundle.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(auth_path, bundle / f"authorized_keys.{target}")
-        _ssh_write_authorized_keys(auth_path, [k["line"] for k in remain], uid, gid)
+            stamp = _unique_stamp()
+            dest = bak_root / f"authorized_keys.{target}.{stamp}"
+            shutil.copy2(auth_path, dest)
+        raw_lines = _ssh_read_auth_lines(auth_path)
+        drop_at = chosen.get("line_no")
+        kept = [ln for i, ln in enumerate(raw_lines) if i != drop_at]
+        _ssh_write_authorized_keys(auth_path, kept, uid, gid)
         result["applied"] = True
         result["keys"] = remain
     except OSError as e:
@@ -1055,7 +1115,7 @@ def apply_sshd_settings(config_path, settings):
     if not new_text.endswith("\n"):
         new_text += "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write(path, new_text, mode=0o644)
+    _atomic_write(path, new_text, mode=_file_mode(path, 0o644))
     changed = [str(path)]
     for dropin in _sshd_dropin_files(path):
         if dropin.is_symlink() or not dropin.is_file():
@@ -1063,7 +1123,7 @@ def apply_sshd_settings(config_path, settings):
         old = dropin.read_text(encoding="utf-8", errors="ignore")
         updated = _sshd_comment_keys(old, keys)
         if updated != old:
-            _atomic_write(dropin, updated, mode=0o644)
+            _atomic_write(dropin, updated, mode=_file_mode(dropin, 0o600))
             changed.append(str(dropin))
     return changed
 
@@ -1116,7 +1176,7 @@ def _ssh_copy_backup(src, dest):
 def _ssh_make_backup(config_path, backup_dir=None, extra_files=None, socket_dropin=None):
     root = _ssh_backup_root(backup_dir)
     root.mkdir(parents=True, exist_ok=True)
-    stamp = time.strftime("%Y%m%d%H%M%S")
+    stamp = _unique_stamp()
     bundle = root / stamp
     if bundle.exists():
         stamp = stamp + "-" + secrets.token_hex(2)
@@ -1219,6 +1279,9 @@ def ssh_harden(port=None, password_auth=None, permit_root_login=None,
     result = {"applied": False, "plan": [], "results": [], "error": None,
               "refused": False, "reminder": _SSH_CLOUD_REMINDER,
               "status": status, "force": bool(force)}
+    if status.get("installed") is False:
+        result.update(refused=True, error="未安装 OpenSSH 服务")
+        return result
     settings = {}
     current_port = status.get("port") or 22
     if port is not None:
@@ -1314,7 +1377,6 @@ def ssh_harden(port=None, password_auth=None, permit_root_login=None,
         if sock.get("active") or sock.get("enabled"):
             result["plan"].append("检测到 ssh.socket，将写入 ListenStream 覆盖")
     result["plan"].append("写入前备份，sshd -t 失败会自动回滚")
-    result["plan"].append(_SSH_CLOUD_REMINDER)
     result["settings"] = settings
     if not apply:
         result["hint"] = "dry-run，未执行。确认后：sudo tmd ssh harden ... --apply"
@@ -1378,8 +1440,7 @@ def ssh_restore(backup_id=None, apply=False, backup_dir=None, config_path=None,
     else:
         chosen = backups[0]
     result["backup_id"] = chosen["id"]
-    result["plan"] = [f"还原 SSH 备份 {chosen['id']}", "sshd -t 通过后再 reload",
-                      _SSH_CLOUD_REMINDER]
+    result["plan"] = [f"还原 SSH 备份 {chosen['id']}", "sshd -t 通过后再 reload"]
     if not apply:
         result["hint"] = "dry-run，未执行。确认后加 --apply"
         return result
@@ -1388,6 +1449,9 @@ def ssh_restore(backup_id=None, apply=False, backup_dir=None, config_path=None,
         result.update(refused=True, error="需要 root：sudo tmd ssh restore --apply")
         return result
     bundle = Path(chosen["path"])
+    if not (bundle / "meta.json").is_file():
+        result.update(refused=True, error=f"备份 {chosen['id']} 缺少 meta.json，拒绝还原")
+        return result
     restored, _meta = _ssh_restore_bundle(bundle, config_path, socket_dropin)
     result["results"].append({"step": "还原文件", "code": 0,
                               "output": "、".join(restored) or "无文件"})
@@ -1458,7 +1522,7 @@ def security_harden_network(apply=False, restore=False, sysctl_file=None,
               "status": security_status() if sysctl_file is None else None}
     if restore:
         result["plan"] = [f"删除 {target}（仅限 tuxmend 管理）",
-                          "按记录还原运行时 sysctl", "sysctl --system"]
+                          "按记录还原这 7 个内核网络 sysctl"]
         if not apply:
             result["hint"] = "dry-run，未执行。确认后加 --apply"
             return result
@@ -1485,12 +1549,10 @@ def security_harden_network(apply=False, restore=False, sysctl_file=None,
                 code, out, err = run(["sysctl", "-w", f"{key}={value}"])
                 result["results"].append({"step": f"还原 {key}", "code": code,
                                           "output": (out or err)[-200:]})
-        if which("sysctl"):
-            run(["sysctl", "--system"], timeout=30)
         result["applied"] = True
         return result
     result["plan"] = [f"写入 {target}"] + [
-        f"{k}={v}" for k, v in SECURITY_NET_SYSCTL.items()] + ["sysctl --system"]
+        f"{k}={v}" for k, v in SECURITY_NET_SYSCTL.items()] + [f"sysctl -p {target}"]
     if not apply:
         result["hint"] = "dry-run，未执行。确认后：sudo tmd security net --apply"
         return result
@@ -1503,7 +1565,15 @@ def security_harden_network(apply=False, restore=False, sysctl_file=None,
     if target.exists() and MANAGED_MARKER not in target.read_text(errors="ignore"):
         result.update(refused=True, error=f"{target} 已存在且不是 tuxmend 管理的")
         return result
-    originals = {k: _read_sysctl(k) for k in SECURITY_NET_SYSCTL}
+    saved = {}
+    if state_path.is_file():
+        try:
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = {}
+    originals = dict(saved.get("originals") or {})
+    for key in SECURITY_NET_SYSCTL:
+        originals.setdefault(key, _read_sysctl(key))
     try:
         state_path.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(state_path, json.dumps({"originals": originals}, indent=2),
@@ -1513,14 +1583,14 @@ def security_harden_network(apply=False, restore=False, sysctl_file=None,
         target.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(target, "\n".join(lines) + "\n", mode=0o644)
         if which("sysctl"):
-            code, out, err = run(["sysctl", "--system"], timeout=30)
-            result["results"].append({"step": "sysctl --system", "code": code,
+            code, out, err = run(["sysctl", "-p", str(target)], timeout=30)
+            result["results"].append({"step": f"sysctl -p {target}", "code": code,
                                       "output": (out or err)[-200:]})
             if code != 0:
                 for key, value in originals.items():
-                    if value is not None:
+                    if key in SECURITY_NET_SYSCTL and value is not None:
                         run(["sysctl", "-w", f"{key}={value}"])
-                result["error"] = "sysctl --system 失败，已尝试还原运行时值"
+                result["error"] = "sysctl -p 失败，已尝试还原运行时值"
                 return result
         result["applied"] = True
     except OSError as e:
@@ -1534,6 +1604,11 @@ def security_enable_fail2ban(apply=False, jail_file=None):
     port_s = ",".join(str(p) for p in sorted(ports))
     result = {"applied": False, "plan": [], "results": [], "error": None,
               "refused": False, "status": _fail2ban_status()}
+    if not SSH_CONFIG_PATH.exists() and not which("sshd"):
+        result["plan"].append("未安装 OpenSSH 服务，暂不配置 sshd 监狱")
+        result["hint"] = "先安装 openssh-server，再启用 fail2ban sshd 防护"
+        if not apply:
+            return result
     pm = pkg_manager()
     if not which("fail2ban-client"):
         if pm == "apt-get":
@@ -1681,6 +1756,22 @@ def do_forward(ipv4=None, ipv6=None, apply=False, sysctl_file=None):
     if target.exists() and MANAGED_MARKER not in target.read_text(errors="ignore"):
         result.update(refused=True, error=f"{target} 已存在且不是 tuxmend 管理的")
         return result
+    state_path = FORWARD_SYSCTL_STATE
+    saved = {}
+    if state_path.is_file():
+        try:
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = {}
+    originals = dict(saved.get("originals") or {})
+    for key in ("net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"):
+        originals.setdefault(key, _read_sysctl(key))
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(state_path, json.dumps({"originals": originals}, indent=2),
+                      mode=0o600)
+    except OSError:
+        pass
     current = {}
     if target.exists():
         for line in target.read_text(errors="ignore").splitlines():
@@ -1866,8 +1957,11 @@ def do_swap(action="status", size=None, apply=False, swap_path=None, fstab=None,
 
 
 def print_ssh_status(r):
-    if r.get("error") and not r.get("settings"):
+    if r.get("error") and not r.get("settings") and r.get("installed") is not False:
         print(r["error"])
+        return
+    if r.get("installed") is False:
+        print(r.get("detail") or "未安装 OpenSSH 服务")
         return
     print(f"SSH 用户 {r.get('user')}  服务 {r.get('service')}  端口 {', '.join(map(str, r.get('ports') or []))}")
     st = r.get("settings") or {}
@@ -7116,6 +7210,8 @@ label.inline,.opt-card label{display:inline-flex;align-items:center;justify-cont
 textarea{width:100%;min-height:84px;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font-family:inherit}
 .pills{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
 .pill{border:1px solid var(--line);border-radius:999px;padding:4px 10px;font-size:12px}
+.ssh-opts{display:flex;flex-wrap:wrap;gap:14px;margin:8px 0}
+.ssh-opts label{display:inline-flex;align-items:center;gap:6px;margin:0;color:var(--text);width:auto}
 """
 
 _WEB_JS = r"""
@@ -7438,49 +7534,10 @@ _WEB_JS = r"""
         '成功 IP ' + ((d.success_ips||[]).join(', ') || '无') +
         '；暴破 ' + ((d.bruteforce||[]).map(function(x){return x.ip+'×'+x.count;}).join(', ') || '无');
     }).catch(function(){});
-    api('/api/ssh/status').then(function(d){
-      var pills = document.getElementById('ssh-pills');
-      if (pills){
-        pills.textContent = '';
-        var st = d.settings || {};
-        [['当前端口', (d.ports||[]).join(',') || d.port],
-         ['密码登录', st.passwordauthentication || '未知'],
-         ['Root 登录', st.permitrootlogin || '未知'],
-         ['已配公钥数', d.key_count],
-         ['服务/Socket', (d.service||'') + ((d.socket&&d.socket.active)?' / socket':'')]].forEach(function(pair){
-          pills.appendChild(el('span', 'pill', pair[0] + ' ' + pair[1]));
-        });
-      }
-      var warn = document.getElementById('ssh-warn');
-      if (warn) warn.textContent = (d.risk_warnings||[]).join('；');
-      var port = document.getElementById('ssh-port');
-      if (port && d.port) port.value = d.port;
-      var sel = document.getElementById('ssh-user');
-      if (sel){
-        var cur = sel.value || d.user;
-        sel.textContent = '';
-        (d.users||[]).forEach(function(u){
-          var o = document.createElement('option');
-          o.value = u.name; o.textContent = u.name;
-          if (u.name === cur) o.selected = true;
-          sel.appendChild(o);
-        });
-      }
-      fillList('ssh-keys', d.keys || [], function(k){
-        var div = el('div', 'row');
-        div.appendChild(el('span', null, '#' + k.index + ' ' + k.type + ' ' + (k.comment||'') + ' ' + k.fingerprint));
-        if (!readonly){
-          var b = el('button', 'btn ghost', '删除');
-          b.onclick = function(){
-            api('/api/ssh/remove-key', {method:'POST', body:{selector: String(k.index), user: formVal('ssh-user'), apply:false}}).then(function(r){
-              if (!confirm((r.plan||[]).join('\\n') + '\\n确认删除？')) return;
-              return api('/api/ssh/remove-key', {method:'POST', body:{selector: String(k.index), user: formVal('ssh-user'), apply:true}});
-            }).then(function(){ refreshAll(); }).catch(function(e){ alert(e.message); });
-          };
-          div.appendChild(b);
-        }
-        return div;
-      });
+    var sshUserSel = document.getElementById('ssh-user');
+    var sshUser = sshUserSel && sshUserSel.value ? sshUserSel.value : '';
+    api('/api/ssh/status' + (sshUser ? ('?user=' + encodeURIComponent(sshUser)) : '')).then(function(d){
+      renderSshStatus(d);
     }).catch(function(){});
     api('/api/security/status').then(function(d){
       var f = document.getElementById('fail2ban-sum');
@@ -7511,6 +7568,8 @@ _WEB_JS = r"""
       if (d.ours) txt += '；当前是 tuxmend 管理的 Swap';
       if ((d.blockers||[]).length) txt += '；' + d.blockers.join('；');
       box.textContent = txt;
+      var createBtn = document.getElementById('swap-create-btn');
+      if (createBtn) createBtn.disabled = !!(d.blockers && d.blockers.length);
     }).catch(function(){});
     api('/api/audit-log').then(function(d){
       var items = d.items || [];
@@ -7545,6 +7604,77 @@ _WEB_JS = r"""
       box.textContent = lines.join('；') + (d.recommended ? '；推荐 ' + d.recommended : '');
     }).catch(function(e){ alert(e.message); });
   };
+  function renderSshStatus(d){
+    var pills = document.getElementById('ssh-pills');
+    if (pills){
+      pills.textContent = '';
+      if (d.installed === false){
+        pills.appendChild(el('span', 'pill', d.detail || '未安装 OpenSSH 服务'));
+      } else {
+        var st = d.settings || {};
+        [['当前端口', (d.ports||[]).join(',') || d.port || '未知'],
+         ['密码登录', st.passwordauthentication || '未知'],
+         ['Root 登录', st.permitrootlogin || '未知'],
+         ['已配公钥数', d.key_count],
+         ['服务/Socket', (d.service||'') + ((d.socket&&d.socket.active)?' / socket':'')]].forEach(function(pair){
+          pills.appendChild(el('span', 'pill', pair[0] + ' ' + pair[1]));
+        });
+      }
+    }
+    var warn = document.getElementById('ssh-warn');
+    if (warn) warn.textContent = (d.risk_warnings||[]).join('；');
+    var port = document.getElementById('ssh-port');
+    if (port && d.port) port.value = d.port;
+    var st = d.settings || {};
+    var rootSel = document.getElementById('ssh-root');
+    if (rootSel && st.permitrootlogin){
+      var rootVal = String(st.permitrootlogin).split(/\s+/)[0];
+      if ([].some.call(rootSel.options, function(o){ return o.value === rootVal; })) rootSel.value = rootVal;
+    }
+    var tries = document.getElementById('ssh-max-tries');
+    if (tries && st.maxauthtries) tries.value = String(st.maxauthtries).split(/\s+/)[0];
+    var noEmpty = document.getElementById('ssh-no-empty');
+    if (noEmpty && st.permitemptypasswords) noEmpty.checked = String(st.permitemptypasswords).toLowerCase() !== 'yes';
+    var noX11 = document.getElementById('ssh-no-x11');
+    if (noX11 && st.x11forwarding) noX11.checked = String(st.x11forwarding).toLowerCase() !== 'yes';
+    var sel = document.getElementById('ssh-user');
+    if (sel){
+      var cur = sel.value || d.user;
+      sel.textContent = '';
+      (d.users||[]).forEach(function(u){
+        var o = document.createElement('option');
+        o.value = u.name; o.textContent = u.name;
+        if (u.name === cur) o.selected = true;
+        sel.appendChild(o);
+      });
+    }
+    var keys = d.keys || [];
+    if (!keys.length){
+      var box = document.getElementById('ssh-keys');
+      if (box) box.textContent = '当前用户还没有配置公钥';
+    } else {
+      fillList('ssh-keys', keys, function(k){
+        var div = el('div', 'row');
+        div.appendChild(el('span', null, '#' + k.index + ' ' + k.type + ' ' + (k.comment||'') + ' ' + k.fingerprint));
+        if (!readonly){
+          var b = el('button', 'btn ghost', '删除');
+          b.onclick = function(){
+            api('/api/ssh/remove-key', {method:'POST', body:{selector: String(k.index), user: formVal('ssh-user'), apply:false}}).then(function(r){
+              if (!confirm((r.plan||[]).join('\\n') + '\\n确认删除？')) return;
+              return api('/api/ssh/remove-key', {method:'POST', body:{selector: String(k.index), user: formVal('ssh-user'), apply:true}});
+            }).then(function(){ refreshAll(); }).catch(function(e){ alert(e.message); });
+          };
+          div.appendChild(b);
+        }
+        return div;
+      });
+    }
+  }
+  var sshUserSelect = document.getElementById('ssh-user');
+  if (sshUserSelect) sshUserSelect.onchange = function(){
+    var user = sshUserSelect.value;
+    api('/api/ssh/status?user=' + encodeURIComponent(user)).then(renderSshStatus).catch(function(e){ alert(e.message); });
+  };
   function sshHardenParams(){
     var portVal = formVal('ssh-port');
     return {
@@ -7562,7 +7692,12 @@ _WEB_JS = r"""
   if (sshPreview) sshPreview.onclick = function(){
     if (readonly) return;
     api('/api/ssh/harden', {method:'POST', body: Object.assign({apply:false}, sshHardenParams())}).then(function(r){
-      alert((r.plan||[]).join('\n') + (r.error ? ('\n' + r.error) : '') + (r.reminder ? ('\n' + r.reminder) : ''));
+      var text = (r.plan||[]).join('\n') + (r.error ? ('\n' + r.error) : '') + (r.reminder ? ('\n' + r.reminder) : '');
+      var out = document.getElementById('ssh-preview-out');
+      if (out){ out.textContent = text; out.classList.remove('hidden'); }
+      openModal('SSH 加固预览', text, null);
+      var ok = document.getElementById('modal-ok');
+      if (ok) ok.style.display = 'none';
     }).catch(function(e){ alert(e.message); });
   };
   var sshApply = document.getElementById('ssh-apply');
@@ -7754,7 +7889,7 @@ def _web_render_home(doc, mon, ports, session=None):
 <option value="4G">4G</option>
 <option value="8G">8G</option>
 </select>
-<p class="ops"><button class="btn" data-action="swap_create" type="button">创建/重建 Swap</button>
+<p class="ops"><button class="btn" id="swap-create-btn" data-action="swap_create" type="button">创建/重建 Swap</button>
 <button class="btn ghost" data-action="swap_remove" type="button">移除 tuxmend Swap</button></p>
 </div>
 <div class="subcard" data-section="startup">
@@ -7789,31 +7924,34 @@ def _web_render_home(doc, mon, ports, session=None):
 <h3>SSH 安全加固</h3>
 <div class="pills" id="ssh-pills"></div>
 <p id="ssh-warn" class="muted"></p>
-<label>SSH 端口</label>
+<label for="ssh-port">SSH 端口</label>
 <input id="ssh-port" type="number" min="22" max="65535">
-<p class="ops"><label class="inline"><input id="ssh-disable-password" type="checkbox"> 关闭密码登录</label>
-<label class="inline"><input id="ssh-no-empty" type="checkbox" checked> 禁空密码</label>
-<label class="inline"><input id="ssh-no-x11" type="checkbox" checked> 禁 X11 转发</label>
-<label class="inline"><input id="ssh-open-fw" type="checkbox" checked> 自动放行新端口</label></p>
-<label>Root 登录策略</label>
+<div class="ssh-opts">
+<label for="ssh-disable-password"><input id="ssh-disable-password" type="checkbox"> 关闭密码登录</label>
+<label for="ssh-no-empty"><input id="ssh-no-empty" type="checkbox" checked> 禁空密码</label>
+<label for="ssh-no-x11"><input id="ssh-no-x11" type="checkbox" checked> 禁 X11 转发</label>
+<label for="ssh-open-fw"><input id="ssh-open-fw" type="checkbox" checked> 自动放行新端口</label>
+</div>
+<label for="ssh-root">Root 登录策略</label>
 <select id="ssh-root">
 <option value="prohibit-password">prohibit-password</option>
 <option value="no">no</option>
 <option value="yes">yes</option>
 </select>
-<label>最大重试次数</label>
+<label for="ssh-max-tries">最大重试次数</label>
 <input id="ssh-max-tries" type="number" min="1" max="10" value="3">
 <p class="muted">关闭密码登录前必须已有公钥。改端口后请同步云安全组，并另开新会话验证。防火墙重置仍只给命令，不在网页一键执行。</p>
-<p class="ops"><button class="btn" id="ssh-preview" type="button">预览变更（Dry-Run）</button>
+<p class="ops"><button class="btn ghost" id="ssh-preview" type="button">预览变更（Dry-Run）</button>
 <button class="btn" id="ssh-apply" type="button">确认应用加固</button>
 <button class="btn ghost" id="ssh-restore" type="button">一键回滚上次 SSH 配置</button></p>
+<pre id="ssh-preview-out" class="hidden"></pre>
 </div>
 <div class="subcard" data-section="ssh-keys">
 <h3>SSH 公钥管理</h3>
-<label>目标用户</label>
+<label for="ssh-user">目标用户</label>
 <select id="ssh-user"></select>
 <div id="ssh-keys"></div>
-<label>粘贴公钥</label>
+<label for="ssh-pubkey">粘贴公钥</label>
 <textarea id="ssh-pubkey" placeholder="ssh-ed25519 AAAA... comment"></textarea>
 <p class="ops"><button class="btn" id="ssh-add-key" type="button">添加公钥</button></p>
 </div>
@@ -9493,7 +9631,10 @@ def uninstall_plan(keep_config=False, home=None, binary=None, unit_dir=None,
 
 
 def do_uninstall(apply=False, keep_config=False, **paths):
-    plan = uninstall_plan(keep_config=keep_config, **paths)
+    plan_paths = {k: v for k, v in paths.items()
+                  if k in ("home", "binary", "unit_dir", "sysctl_file",
+                           "state_dir", "log_file")}
+    plan = uninstall_plan(keep_config=keep_config, **plan_paths)
     result = {"plan": plan, "applied": False, "results": [], "error": None}
     if not apply:
         return result
@@ -9550,6 +9691,31 @@ def do_uninstall(apply=False, keep_config=False, **paths):
                 return result
         else:
             skipped.append("tuxmend swapfile 清理（需 sudo）")
+    if is_root:
+        sec = security_harden_network(
+            apply=True, restore=True,
+            sysctl_file=paths.get("security_sysctl_file"),
+            state_file=paths.get("security_state_file"))
+        if sec.get("applied") or sec.get("refused"):
+            result["results"].append({
+                "step": "还原内核网络安全 sysctl",
+                "code": 0 if not sec.get("error") else 1,
+                "output": sec.get("error") or "已还原"})
+        fwd_state = Path(paths.get("forward_state_file") or FORWARD_SYSCTL_STATE)
+        if fwd_state.is_file():
+            try:
+                originals = json.loads(fwd_state.read_text(encoding="utf-8")).get("originals") or {}
+            except (OSError, ValueError):
+                originals = {}
+            for key, value in originals.items():
+                if value is None:
+                    continue
+                code, out, err = run(["sysctl", "-w", f"{key}={value}"])
+                result["results"].append(
+                    {"step": f"还原转发 {key}={value}", "code": code,
+                     "output": (out or err)[-200:]})
+    elif SECURITY_SYSCTL_FILE.exists() or FORWARD_SYSCTL_FILE.exists():
+        skipped.append("内核网络/转发运行时还原（需 sudo）")
     # 恢复失败就停在这里：保留状态/程序/持久化文件，修好后可幂等重试
     restore_failed = [r for r in result["results"]
                       if r["code"] != 0 and r["step"].startswith(("还原", "停用"))]
@@ -10225,7 +10391,7 @@ def main(argv=None):
             st = r.get("status") or {}
             print(f"Swap 总量 {human(st.get('total') or 0)}  已用 {human(st.get('used') or 0)}  "
                   f"tuxmend管理={st.get('ours')}")
-            if st.get("blockers"):
+            if st.get("blockers") and not r.get("error"):
                 print("；".join(st["blockers"]))
             for line in r.get("plan") or []:
                 print("计划：" + str(line))
