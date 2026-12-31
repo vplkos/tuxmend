@@ -12,7 +12,7 @@ Windows 有电脑安全管家，Linux 没有——那就自己做一个。
 **买了 VPS 却不知道下一步干什么？`tuxmend doctor` 先把机器上平时看不见的问题摊开，并告诉你下一步敲什么。**
 一个零依赖 Python 脚本，从新机初始化、打补丁、DNS/磁盘/端口体检，到带两步确认的安全操作面板和多机巡检，不用背命令、不用到处抄教程。
 
-> 原名 tuxguard，现改名 **tuxmend**。仓库：<https://github.com/vplkos/tuxmend>。安装后命令是 `tuxmend`，脚本文件仍是 `linux_guardian.py`。当前版本 **0.5.0**。
+> 仓库：<https://github.com/vplkos/tuxmend>。安装后命令是 `tuxmend`，脚本文件仍是 `linux_guardian.py`。当前版本 **0.5.0**。
 
 ## 快速上手
 
@@ -35,15 +35,15 @@ tuxmend doctor
 
 ## 长啥样
 
-**Web 操作面板**（`tuxmend web`，默认带两步确认；也可 `--readonly` 退回只读。下图是早期只读界面示意）：
+**Web 安全操作面板**（`tuxmend web`，v0.5.0 默认两步确认：先预览 dry-run 计划，再二次确认执行；也可 `--readonly` 退回只读）：
 
-![tuxmend Web 只读面板](docs/web-panel.svg)
+![tuxmend v0.5.0 安全操作面板](docs/web-panel.svg)
 
-**终端一键体检**（`tuxmend doctor`，红黄绿 + 总分 + 修复命令，只读不乱改）：
+**终端一键体检**（`tuxmend doctor`，红黄绿 + 总分 + 登录/暴破与更新/重启提醒，每条问题带可复制修复命令）：
 
 ![tuxmend doctor 一键体检](docs/doctor.svg)
 
-> 上面两张图是在一台真实机器上跑出的结果：内存吃满被标红、163 个安全更新没打、SSH 还开着密码登录——tuxmend 就是把这些平时看不见的问题摆到你面前，并告诉你下一步敲什么。
+> 上面两张图按 v0.5.0 的真实面板布局和 doctor 输出结构绘制。示例是一台典型 VPS：内存吃满被标红、163 个安全更新没打、SSH 还开着密码登录，并出现暴破来源——tuxmend 就是把这些平时看不见的问题摆到你面前，并告诉你下一步敲什么。
 
 ---
 
