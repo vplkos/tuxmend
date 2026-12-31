@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1288" viewBox="0 0 1280 1288" role="img" aria-label="tuxmend v0.6.1 五分类安全操作面板">
-  <rect width="1280" height="1288" fill="#f4f6f8"/>
-  <rect x="24" y="24" width="1232" height="1240" rx="18" fill="#ffffff" stroke="#dde4ea"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1180" viewBox="0 0 1280 1180" role="img" aria-label="tuxmend v0.6.1 五分类安全操作面板">
+  <rect width="1280" height="1180" fill="#f4f6f8"/>
+  <rect x="24" y="24" width="1232" height="1132" rx="18" fill="#ffffff" stroke="#dde4ea"/>
   <rect x="24" y="24" width="1232" height="64" rx="18" fill="#e8edf1"/>
   <rect x="24" y="64" width="1232" height="24" fill="#e8edf1"/>
   <circle cx="56" cy="56" r="9" fill="#ff5f56"/>
@@ -35,7 +35,7 @@
   <rect x="944" y="228" width="280" height="52" rx="12" fill="#1c2733"/>
   <text x="1008" y="260" font-size="18" font-weight="700" fill="#ffffff" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">一键加速优化</text>
 
-  <rect x="56" y="300" width="360" height="196" rx="14" fill="#ffffff" stroke="#dde4ea"/>
+  <rect x="56" y="300" width="360" height="210" rx="14" fill="#ffffff" stroke="#dde4ea"/>
   <text x="80" y="332" font-size="18" font-weight="700" fill="#1c2733" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">体检与概览</text>
   <text x="80" y="392" font-size="52" font-weight="700" fill="#d92d20" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">25</text>
   <text x="150" y="392" font-size="16" fill="#5b6b7a" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">/100 综合健康分 · D 级</text>
@@ -47,19 +47,30 @@
   <circle cx="236" cy="454" r="7" fill="#d92d20"/>
   <text x="250" y="459" font-size="15" fill="#5b6b7a" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">红 3</text>
 
-  <rect x="432" y="300" width="792" height="196" rx="14" fill="#ffffff" stroke="#dde4ea"/>
-  <text x="456" y="332" font-size="18" font-weight="700" fill="#1c2733" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">五个分类，不再摊成 11 个平铺标签</text>
-  <text x="456" y="364" font-size="15" fill="#1c2733" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">系统维护：测速换源 · 安全/全部更新 · 自动安全更新 · 垃圾与 Docker 清理</text>
-  <text x="456" y="392" font-size="15" fill="#1c2733" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">性能与基础：可逆优化与还原 · 开机自启 · 时区 / NTP / 主机名</text>
-  <text x="456" y="420" font-size="15" fill="#1c2733" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">安全防护：高危端口与防火墙 · 登录暴破 · SSH 防锁死引导（只给命令）</text>
-  <text x="456" y="448" font-size="15" fill="#1c2733" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">运维扩展：告警推送 · 多机巡检 · 操作审计日志</text>
-  <text x="456" y="476" font-size="14" fill="#5b6b7a" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">任意分类写操作成功后，概览分数和清单会自动刷新。</text>
+  <rect x="432" y="300" width="792" height="210" rx="14" fill="#ffffff" stroke="#dde4ea"/>
+  <text x="456" y="326" font-size="15" font-weight="700" fill="#1c2733" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">内存</text>
+  <text x="456" y="350" font-size="20" font-weight="700" fill="#d92d20" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">97.3%</text>
+  <text x="526" y="350" font-size="13" fill="#5b6b7a" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">可用 213.8M / 7.8G</text>
+  <rect x="456" y="360" width="744" height="10" rx="5" fill="#e8edf1"/>
+  <rect x="456" y="360" width="724" height="10" rx="5" fill="#d92d20"/>
 
-  <rect x="56" y="516" width="1168" height="520" rx="14" fill="#ffffff" stroke="#dde4ea"/>
-  <text x="80" y="552" font-size="18" font-weight="700" fill="#1c2733" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">问题清单：可交互修复的项点按钮，不想改就暂不处理</text>
+  <text x="456" y="392" font-size="15" font-weight="700" fill="#1c2733" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">磁盘</text>
+  <text x="456" y="416" font-size="20" font-weight="700" fill="#1a9e4b" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">11.7%</text>
+  <text x="526" y="416" font-size="13" fill="#5b6b7a" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">根分区 / · 剩余 131.8G</text>
+  <rect x="456" y="426" width="744" height="10" rx="5" fill="#e8edf1"/>
+  <rect x="456" y="426" width="87" height="10" rx="5" fill="#1a9e4b"/>
+
+  <text x="456" y="458" font-size="15" font-weight="700" fill="#1c2733" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">安全更新</text>
+  <text x="456" y="482" font-size="20" font-weight="700" fill="#d99400" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">163</text>
+  <text x="504" y="482" font-size="13" fill="#5b6b7a" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">个待装 · 待更新 197 · 需要重启</text>
+  <rect x="456" y="490" width="744" height="10" rx="5" fill="#e8edf1"/>
+  <rect x="456" y="490" width="580" height="10" rx="5" fill="#f5b301"/>
+
+  <rect x="56" y="528" width="1168" height="508" rx="14" fill="#ffffff" stroke="#dde4ea"/>
+  <text x="80" y="564" font-size="18" font-weight="700" fill="#1c2733" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">问题清单：可交互修复的项点按钮，不想改就暂不处理</text>
 
   <circle cx="88" cy="586" r="8" fill="#d92d20"/>
-  <text x="108" y="592" font-size="16" fill="#1c2733" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">内存：已用 97.3%  [仅引导·防锁死]</text>
+  <text x="108" y="592" font-size="16" fill="#1c2733" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">内存：已用 97.3%  [手动核对]</text>
   <rect x="980" y="572" width="100" height="28" rx="8" fill="#ffffff" stroke="#dde4ea"/>
   <text x="996" y="591" font-size="13" fill="#1c2733" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">暂不处理</text>
   <text x="108" y="616" font-size="13" fill="#40536a" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">free -h; ps aux --sort=-%mem | head</text>
@@ -91,17 +102,12 @@
   <rect x="980" y="796" width="100" height="28" rx="8" fill="#ffffff" stroke="#dde4ea"/>
   <text x="996" y="815" font-size="13" fill="#1c2733" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">暂不处理</text>
 
-  <rect x="80" y="848" width="1120" height="164" rx="12" fill="#f8fafb" stroke="#dde4ea"/>
-  <text x="100" y="880" font-size="16" font-weight="700" fill="#1c2733" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">两步确认仍然保留：预览 dry-run → 确认执行</text>
-  <text x="100" y="908" font-size="14" fill="#5b6b7a" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">点「预览并处理」只出计划；弹窗里再点确认才会 --apply。非 root 只能预览。</text>
+  <rect x="80" y="848" width="1120" height="120" rx="12" fill="#f8fafb" stroke="#dde4ea"/>
+  <text x="100" y="880" font-size="16" font-weight="700" fill="#1c2733" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">两步确认：预览 dry-run → 确认执行</text>
+  <text x="100" y="908" font-size="14" fill="#5b6b7a" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">点「预览并处理」只出计划；弹窗里再点确认才会执行。非 root 只能预览。</text>
   <text x="100" y="936" font-size="14" fill="#5b6b7a" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">执行成功后立刻重新体检：该项变绿，其余项仍可继续选或暂不处理。</text>
-  <text x="100" y="964" font-size="14" fill="#5b6b7a" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">若刚打完安全补丁，综合健康分会从 25 刷新到 30，绿 7 / 黄 5 / 红 3。</text>
-  <text x="100" y="992" font-size="14" fill="#5b6b7a" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">当前画面仍是修复前快照，分数与 doctor 图保持一致。</text>
 
   <rect x="56" y="1056" width="1168" height="88" rx="12" fill="#fff4d6"/>
   <text x="80" y="1090" font-size="15" font-weight="700" fill="#6a4b00" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">SSH 关密码、防火墙重置、高危端口仍只给可复制命令，防锁死</text>
   <text x="80" y="1118" font-size="13" fill="#6a4b00" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">先确认密钥能登录，再改 PermitRootLogin / PasswordAuthentication。安全组请到云控制台按最小权限改。</text>
-
-  <text x="56" y="1180" font-size="14" fill="#5b6b7a" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">示例分数与 doctor 图一致：综合健康分 25/100，安全审计分 44/100，绿 6 / 黄 6 / 红 3。</text>
-  <text x="56" y="1208" font-size="14" fill="#5b6b7a" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">打完安全补丁后的示意刷新：综合健康分 30/100，绿 7 / 黄 5 / 红 3。</text>
 </svg>

@@ -22,10 +22,10 @@
   <text x="36" y="250" font-size="18" fill="#96b4d7" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">待处理问题：</text>
 
   <circle cx="44" cy="278" r="8" fill="#d92d20"/>
-  <text x="64" y="284" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">1. [仅引导·防锁死] [红] 内存：已用 97.3%，可用 213.8M/7.8G</text>
+  <text x="64" y="284" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">1. [手动核对] [红] 内存：已用 97.3%，可用 213.8M/7.8G</text>
 
   <circle cx="44" cy="314" r="8" fill="#d92d20"/>
-  <text x="64" y="320" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">2. [仅引导·防锁死] [红] SSH 登录失败(24h)：1153 次</text>
+  <text x="64" y="320" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">2. [手动核对] [红] SSH 登录失败(24h)：1153 次</text>
 
   <circle cx="44" cy="350" r="8" fill="#f5b301"/>
   <text x="64" y="356" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">3. [可交互修复] [黄] 系统更新：197 个待更新，其中安全更新 163 个</text>
@@ -40,10 +40,10 @@
   <text x="64" y="464" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">6. [可交互修复] [黄] 其他安全巡检：fail2ban 未安装；自动安全更新未开启</text>
 
   <circle cx="44" cy="494" r="8" fill="#d92d20"/>
-  <text x="64" y="500" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">7. [仅引导·防锁死] [红] SSH 暴破：203.0.113.18×842，198.51.100.27×311</text>
+  <text x="64" y="500" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">7. [手动核对] [红] SSH 暴破：203.0.113.18×842，198.51.100.27×311</text>
 
   <circle cx="44" cy="530" r="8" fill="#f5b301"/>
-  <text x="64" y="536" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">8. [仅引导·防锁死] [黄] 登录来源：新出现的成功登录 IP：198.51.100.9</text>
+  <text x="64" y="536" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">8. [手动核对] [黄] 登录来源：新出现的成功登录 IP：198.51.100.9</text>
 
   <circle cx="44" cy="566" r="8" fill="#f5b301"/>
   <text x="64" y="572" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">9. [可交互修复] [黄] 系统优化：2 项可做可逆优化</text>

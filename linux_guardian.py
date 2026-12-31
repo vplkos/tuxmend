@@ -2664,17 +2664,37 @@ def live_doctor():
     return doctor(update=update_check(), dns=dns_check(), disk=disk_report())
 
 
+_LOCKOUT_CHECK_NAMES = ("SSH 安全", "防火墙", "暴露端口")
+_SKIPPED_CHECK_NAMES = ("systemd 服务", "登录日志")
+
+
 def classify_doctor_check(check):
-    """终端交互修复与 Web 面板共用：可交互修复 vs 仅引导·防锁死。"""
+    """终端交互修复与 Web 面板共用标签。
+    [仅引导·防锁死] 只留给 SSH 配置、防火墙、暴露端口。
+    非 systemd / 已跳过 / 只读项用 [只读/已跳过] 或 [手动核对]。
+    """
     level = (check or {}).get("level")
+    name = str((check or {}).get("name") or "")
+    detail = str((check or {}).get("detail") or "")
     if level == "green":
         return {"kind": "ok", "action": None, "tag": "", "guide": False}
     action = _web_safe_actions_for_check(check)
     if action:
         return {"kind": "fixable", "action": action, "tag": "[可交互修复]",
                 "guide": False}
-    return {"kind": "guide", "action": None, "tag": "[仅引导·防锁死]",
-            "guide": True}
+    if name in _LOCKOUT_CHECK_NAMES:
+        return {"kind": "guide", "action": None, "tag": "[仅引导·防锁死]",
+                "guide": True, "lockout": True}
+    skipped = (
+        name in _SKIPPED_CHECK_NAMES
+        or "已跳过" in detail
+        or "未运行 systemd" in detail
+        or "D-Bus" in detail
+        or (name == "时间同步" and ("无法" in detail or "没找到" in detail))
+    )
+    tag = "[只读/已跳过]" if skipped else "[手动核对]"
+    return {"kind": "guide", "action": None, "tag": tag,
+            "guide": True, "lockout": False}
 
 
 def interactive_issues(doc, skipped=None, include_startup=True):
@@ -2693,6 +2713,7 @@ def interactive_issues(doc, skipped=None, include_startup=True):
             "action": info["action"],
             "tag": "[已跳过]" if key in skipped else info["tag"],
             "skipped": key in skipped,
+            "lockout": bool(info.get("lockout")),
         })
     if include_startup and _systemd_running():
         try:
@@ -2768,13 +2789,19 @@ def _print_interactive_menu(items, show_skipped=False):
 def _guide_lines(item):
     check = item.get("check") or {}
     name = check.get("name") or ""
-    lines = [
-        f"「{name}」有锁死或误操作风险，tuxmend 不会自动改。",
-        "请按下面步骤人工确认后再动手：",
-    ]
+    lockout = bool(item.get("lockout")) or name in _LOCKOUT_CHECK_NAMES
+    if lockout:
+        lines = [
+            f"「{name}」有锁死或误操作风险，tuxmend 不会自动改。",
+            "请按下面步骤人工确认后再动手：",
+        ]
+    else:
+        lines = [
+            f"「{name}」需要人工核对，tuxmend 不会自动改。",
+        ]
     if check.get("fix_cmd"):
         lines.append("建议命令：" + check["fix_cmd"])
-    if "SSH" in name:
+    if name == "SSH 安全" or (lockout and "SSH" in name):
         lines += [
             "1. 另开一个终端，确认密钥能登录：ssh -i <密钥> user@host",
             "2. 备份：sudo cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak",
@@ -2797,8 +2824,12 @@ def _guide_lines(item):
             "1. 跑 sudo tuxmend logins 核对来源 IP",
             "2. 确认不是自己的新出口后，再用 fail2ban 或安全组限源",
         ]
-    else:
+    elif check.get("fix_cmd"):
         lines.append("请复制上方修复命令，确认影响后再手动执行。")
+    elif "已跳过" in str(check.get("detail") or "") or "未运行 systemd" in str(check.get("detail") or ""):
+        lines.append("当前环境无法自动处理这一项，可先跳过。")
+    else:
+        lines.append("请按该项说明人工核对后再决定是否处理。")
     return lines
 
 
@@ -2870,7 +2901,7 @@ def run_doctor_interactive(input_fn=None, doctor_fn=None, apply_fn=None,
     ask = _doctor_input_fn(input_fn)
     skipped = set()
     show_skipped = False
-    print("进入交互式逐项修复。plain 的 tuxmend doctor 仍然只读。")
+    print("进入交互式逐项修复。不带参数的 tuxmend doctor 仍然只读。")
     try:
         doc = doctor_fn()
         while True:
@@ -4408,9 +4439,12 @@ def settings_report():
         _, out, _ = run(["hostnamectl", "--static"], timeout=5)
         if out:
             host = out.splitlines()[0].strip() or host
+    systemd_ok = bool(_systemd_running())
+    ntp_available = bool(systemd_ok and which("timedatectl") and ntp is not None)
     return {
         "timezone": tz, "ntp": ntp, "ntp_synchronized": synced,
         "hostname": host, "timezones": list(COMMON_TIMEZONES),
+        "systemd": systemd_ok, "ntp_available": ntp_available,
     }
 
 
@@ -5395,14 +5429,15 @@ li.skipped{opacity:.65}
 ul.checks{list-style:none;margin:0;padding:0}
 ul.checks li{padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
 ul.checks li .btn, ul.checks li button{margin-left:8px;vertical-align:middle}
-code{display:block;margin-top:4px;background:var(--bg);border-radius:6px;padding:6px 8px;font-size:12px;white-space:pre-wrap;word-break:break-all}
+code,pre{display:block;margin-top:4px;background:var(--bg);border-radius:6px;padding:6px 8px;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;overflow-x:auto;word-break:normal}
 .row{display:flex;justify-content:space-between;gap:8px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
 .banner{padding:10px 12px;border-radius:8px;background:#fff4d6;color:#6a4b00;margin:10px 0}
 @media (prefers-color-scheme:dark){.banner{background:#3a2e12;color:#ffd98a}}
 #modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:center;justify-content:center;padding:16px}
 #modal.show{display:flex}
 .dialog{background:var(--card);border-radius:12px;max-width:640px;width:100%;padding:16px;max-height:80vh;overflow:auto}
-pre{white-space:pre-wrap;word-break:break-all;background:var(--bg);padding:10px;border-radius:8px;font-size:12px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;overflow-x:auto;word-break:normal;background:var(--bg);padding:10px;border-radius:8px;font-size:12px}
+#modal-root-hint{display:none}
 .hidden{display:none}
 body[data-readonly="1"] .ops, body[data-readonly="1"] [data-action]{display:none}
 .quick{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:14px 0}
@@ -5419,6 +5454,7 @@ _WEB_JS = r"""
   var token = new URLSearchParams(location.search).get('token') || '';
   var csrf = document.querySelector('meta[name="tuxmend-csrf"]').getAttribute('content') || '';
   var readonly = document.body.getAttribute('data-readonly') === '1';
+  var isRoot = document.body.getAttribute('data-root') === '1';
   function headers(json){
     var h = {};
     if (token) h['X-Tuxmend-Token'] = token;
@@ -5456,6 +5492,18 @@ _WEB_JS = r"""
     document.getElementById('modal-title').textContent = title;
     document.getElementById('modal-plan').textContent = planText;
     pending = confirmId;
+    var ok = document.getElementById('modal-ok');
+    var hint = document.getElementById('modal-root-hint');
+    if (!isRoot){
+      if (ok) ok.style.display = 'none';
+      if (hint){
+        hint.style.display = 'block';
+        hint.textContent = '当前非 root，只能预览；执行修改请运行 sudo tuxmend web';
+      }
+    } else {
+      if (ok) ok.style.display = '';
+      if (hint) hint.style.display = 'none';
+    }
     modal.classList.add('show');
   }
   function formVal(id){
@@ -5536,10 +5584,11 @@ _WEB_JS = r"""
         li.appendChild(el('strong', null, key));
         li.appendChild(document.createTextNode('：' + (ch.detail || '')));
         var aptHint = /软件源索引为空|尚未更新缓存/.test(ch.detail || '');
-        if (aptHint) li.appendChild(el('span', 'muted', ' 将先刷新软件源索引'));
-        var lockout = /SSH|防火墙|暴露端口|内存|登录/.test(ch.name || '');
+        if (aptHint) li.appendChild(el('span', 'muted', '；点右侧按钮可先刷新软件源索引'));
+        var lockout = /SSH 安全|防火墙|暴露端口/.test(ch.name || '');
         if (ch.level !== 'green'){
-          li.appendChild(el('span', 'muted', skipped[key] ? ' [已跳过]' : (ch.web_action ? ' [可交互修复]' : ' [仅引导·防锁死]')));
+          var tag = skipped[key] ? '[已跳过]' : (ch.issue_tag || (ch.web_action ? '[可交互修复]' : '[手动核对]'));
+          li.appendChild(el('span', 'muted', ' ' + tag));
         }
         if (ch.fix_cmd && (readonly || lockout || !ch.web_action)) li.appendChild(el('code', null, ch.fix_cmd));
         if (!readonly && ch.web_action && ch.level !== 'green' && !skipped[key]){
@@ -5641,7 +5690,11 @@ _WEB_JS = r"""
     }).catch(function(){});
     api('/api/settings').then(function(d){
       var box = document.getElementById('settings-sum');
-      if (box) box.textContent = '时区 ' + (d.timezone||'?') + ' · NTP ' + (d.ntp||'?') + ' · 主机名 ' + (d.hostname||'?');
+      var ntpText = (d.ntp_available === false || d.ntp == null || d.ntp === '')
+        ? '不可用（非 systemd 环境）' : d.ntp;
+      if (box) box.textContent = '时区 ' + (d.timezone||'未知') + ' · NTP ' + ntpText + ' · 主机名 ' + (d.hostname||'未知');
+      var ntpBtn = document.querySelector('[data-action="ntp_on"]');
+      if (ntpBtn) ntpBtn.style.display = d.ntp_available ? '' : 'none';
       var sel = document.getElementById('tz-select');
       if (sel && d.timezones){
         sel.textContent = '';
@@ -5687,6 +5740,8 @@ _WEB_JS = r"""
       if (!dk) return;
       var info = d.docker || {};
       dk.textContent = info.available ? ('Docker 悬空镜像 ' + (info.dangling_count||0) + ' 个，构建缓存可单独清理') : (info.note || '');
+      var dockerBtn = document.getElementById('docker-clean-btn');
+      if (dockerBtn) dockerBtn.style.display = info.available ? '' : 'none';
     }).catch(function(){});
     api('/api/ports').then(function(d){
       var box = document.getElementById('ports-sum');
@@ -5714,7 +5769,13 @@ _WEB_JS = r"""
         '；暴破 ' + ((d.bruteforce||[]).map(function(x){return x.ip+'×'+x.count;}).join(', ') || '无');
     }).catch(function(){});
     api('/api/audit-log').then(function(d){
-      fillList('audit-log', d.items || [], function(it){
+      var items = d.items || [];
+      var box = document.getElementById('audit-log');
+      if (!items.length){
+        if (box) box.textContent = '暂无操作记录';
+        return;
+      }
+      fillList('audit-log', items, function(it){
         var div = el('div', 'row');
         div.appendChild(el('span', null, (it.time||'') + ' ' + (it.action||'') + ' ' + (it.mode||'') + ' ' + (it.ok?'成功':'失败') + ' ' + (it.summary||'')));
         return div;
@@ -5757,17 +5818,17 @@ def _web_render_home(doc, mon, ports, session=None):
         if action:
             ch["web_action"] = action
         name = str(ch.get("name") or "")
-        lockout = any(k in name for k in ("SSH", "防火墙", "暴露端口", "内存", "登录"))
+        lockout = name in ("SSH 安全", "防火墙", "暴露端口")
         apt_hint = ("软件源索引为空" in str(ch.get("detail") or "")
                     or "尚未更新缓存" in str(ch.get("detail") or ""))
         show_cmd = ch.get("fix_cmd") and (lockout or not action or session.get("readonly"))
         fix = f"<code>{esc(ch.get('fix_cmd'))}</code>" if show_cmd else ""
-        hint = ' <span class="muted">将先刷新软件源索引</span>' if apt_hint else ""
+        hint = ' <span class="muted">；点右侧按钮可先刷新软件源索引</span>' if apt_hint else ""
         tag = ""
         skip = ""
         if ch.get("level") != "green":
-            tag = (' <span class="muted">[可交互修复]</span>' if action
-                   else ' <span class="muted">[仅引导·防锁死]</span>')
+            info = classify_doctor_check(ch)
+            tag = f' <span class="muted">{esc(info.get("tag") or "")}</span>'
             skip = '<button class="btn ghost skip" type="button">暂不处理</button>'
         btn = ""
         if action and not session.get("readonly") and ch.get("level") != "green":
@@ -5777,6 +5838,7 @@ def _web_render_home(doc, mon, ports, session=None):
     mem = mon.get("memory") or {}
     mem_pct = _web_pct(mem.get("used_percent"))
     readonly = "1" if session.get("readonly") else "0"
+    is_root = "1" if session.get("is_root") else "0"
     root_banner = ""
     if not session.get("readonly") and not session.get("is_root"):
         root_banner = ('<div class="banner">当前不是 root。页面可以预览计划，'
@@ -5793,7 +5855,7 @@ def _web_render_home(doc, mon, ports, session=None):
 <title>tuxmend 安全操作面板</title>
 <style>{_WEB_CSS}</style>
 </head>
-<body data-readonly="{readonly}">
+<body data-readonly="{readonly}" data-root="{is_root}">
 <div class="wrap">
 <h1>tuxmend 安全操作面板</h1>
 <div class="sub">{esc(mon.get("host"))} · {esc(mon.get("os"))} · 默认只监听本机，写操作需两步确认</div>
@@ -5854,7 +5916,7 @@ def _web_render_home(doc, mon, ports, session=None):
 <div id="clean-plan"></div>
 <p id="docker-sum" class="muted"></p>
 <p class="ops"><button class="btn" data-action="clean" type="button">预览并清理</button>
-<button class="btn ghost" data-action="clean_docker" type="button">预览并清理 Docker 缓存</button></p>
+<button class="btn ghost" id="docker-clean-btn" data-action="clean_docker" type="button" style="display:none">预览并清理 Docker 缓存</button></p>
 </div>
 </section>
 <section class="card hidden" data-panel="perf">
@@ -5936,6 +5998,7 @@ def _web_render_home(doc, mon, ports, session=None):
 <div id="modal"><div class="dialog">
 <h2 id="modal-title">确认计划</h2>
 <pre id="modal-plan"></pre>
+<p id="modal-root-hint" class="banner">当前非 root，只能预览；执行修改请运行 sudo tuxmend web</p>
 <p><button class="btn" id="modal-ok" type="button">确认执行</button>
 <button class="btn ghost" id="modal-cancel" type="button">取消</button></p>
 </div></div>
@@ -6077,6 +6140,7 @@ class _TuxmendWebHandler(http.server.BaseHTTPRequestHandler):
                     action = _web_safe_actions_for_check(ch)
                     if action:
                         ch["web_action"] = action
+                    ch["issue_tag"] = classify_doctor_check(ch).get("tag")
                 mon = monitor()
                 ports = mon.get("listening") or listening_ports()
                 self._send(200, _web_render_home(doc, mon, ports, self._session()),
@@ -6091,6 +6155,7 @@ class _TuxmendWebHandler(http.server.BaseHTTPRequestHandler):
                     action = _web_safe_actions_for_check(ch)
                     if action:
                         ch["web_action"] = action
+                    ch["issue_tag"] = classify_doctor_check(ch).get("tag")
                 self._send_json(200, doc)
             elif path == "/api/monitor":
                 self._send_json(200, monitor())
@@ -6561,18 +6626,18 @@ def optimize_report(journald_file=None, swap_path=None, fstab=None, state_dir=No
         current_bits = []
         target_bits = []
         if filemax_ok:
-            current_bits.append(f"file-max={filemax}（已达标，保持原值不变）")
+            current_bits.append("fs.file-max 已达标，保持原值不变")
         elif filemax is not None:
-            current_bits.append(f"file-max={filemax}")
-            target_bits.append("file-max=1048576")
+            current_bits.append(f"fs.file-max：{filemax}")
+            target_bits.append("fs.file-max：1048576")
         if fastopen_ok:
-            current_bits.append(f"fastopen={fastopen}（已达标，保持原值不变）")
+            current_bits.append("tcp_fastopen 已达标，保持原值不变")
         elif fastopen is not None:
-            current_bits.append(f"fastopen={fastopen}")
-            target_bits.append("tcp_fastopen=3")
+            current_bits.append(f"tcp_fastopen：{fastopen}")
+            target_bits.append("tcp_fastopen：3")
         add("文件描述符与网络",
-            " ".join(current_bits) or f"file-max={filemax} fastopen={fastopen}",
-            " ".join(target_bits) or "仅调整未达标项",
+            "；".join(current_bits) or f"tcp_fastopen：{fastopen}",
+            "；".join(target_bits) or "仅调整未达标项",
             "suggest",
             "只改尚未达标的项；已达标的 fs.file-max 保持原值不变",
             "sysctl:fs.file-max", item_id="filemax",
