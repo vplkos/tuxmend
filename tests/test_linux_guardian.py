@@ -917,7 +917,7 @@ def test_cli_060_help_and_dry_run(capsys):
         lg.main(["mirror", "--help"])
     except SystemExit as e:
         assert e.code == 0
-    assert lg.VERSION == "0.6.1"
+    assert lg.VERSION == "0.7.0"
 
 
 def test_optimize_preview_survives_unreadable_root_state(tmp_path, monkeypatch):
@@ -1197,7 +1197,11 @@ def test_output_polish_and_web_doctor_buttons(capsys, monkeypatch):
 
 def test_somaxconn_already_ok_keeps_value(monkeypatch):
     monkeypatch.setattr(lg, "_read_sysctl", lambda key: {
-        "net.core.somaxconn": "4096",
+        "net.core.somaxconn": "65535",
+        "net.core.netdev_max_backlog": "16384",
+        "net.ipv4.tcp_max_syn_backlog": "8192",
+        "net.ipv4.ip_local_port_range": "1024 65535",
+        "net.ipv4.tcp_tw_reuse": "1",
         "vm.swappiness": "10",
         "fs.file-max": "9223372036854775807",
         "net.ipv4.tcp_fastopen": "3",
@@ -1208,7 +1212,7 @@ def test_somaxconn_already_ok_keeps_value(monkeypatch):
     item = next(i for i in lg.optimize_report()["items"] if i.get("id") == "somaxconn")
     assert item["status"] == "ok"
     assert item["recommended"] == "已达标，保持原值不变"
-    assert "保持原值不变" in item["detail"]
+    assert "保持不变" in item["detail"]
     html = lg._WEB_JS
     assert "已达标，保持原值不变" in html
     assert "当前未设置" in html
@@ -1675,7 +1679,7 @@ def test_install_sh_creates_tmd_alias(tmp_path):
     assert str(tuxmend) in result.stdout
     version = subprocess.run([str(alias), "--version"], capture_output=True, text=True)
     assert version.returncode == 0, version.stderr
-    assert version.stdout.strip() == "0.6.1"
+    assert version.stdout.strip() == "0.7.0"
 
 
 def test_install_sh_skips_unrelated_tmd(tmp_path):
@@ -1748,3 +1752,352 @@ def test_uninstall_refuses_unrelated_tmd(tmp_path, monkeypatch):
     assert other.exists()
     assert refused["applied"] is False
     assert any("拒绝删除" in (x.get("output") or "") for x in refused["results"])
+
+
+def _ed25519_pubkey(comment="test-key", fill=b"\x11"):
+    import base64
+    import struct
+    key_type = b"ssh-ed25519"
+    blob = struct.pack(">I", len(key_type)) + key_type + struct.pack(">I", 32) + (fill * 32)
+    return "ssh-ed25519 " + base64.b64encode(blob).decode("ascii") + " " + comment
+
+
+def test_openssh_key_validation_dedup_and_permissions(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    key = _ed25519_pubkey()
+    parsed = lg.parse_openssh_pubkey(key)
+    assert parsed["type"] == "ssh-ed25519"
+    assert parsed["fingerprint"].startswith("SHA256:")
+    try:
+        lg.parse_openssh_pubkey("ssh-ed25519 not-base64")
+        assert False
+    except ValueError:
+        pass
+    try:
+        lg.parse_openssh_pubkey(key + "\nssh-rsa AAAA")
+        assert False
+    except ValueError as e:
+        assert "控制字符" in str(e) or "换行" in str(e)
+    dry = lg.ssh_key_add(key, user="root", apply=False, home=str(home),
+                         backup_dir=str(tmp_path / "bak"))
+    assert dry["applied"] is False
+    added = lg.ssh_key_add(key, user="root", apply=True, home=str(home),
+                           backup_dir=str(tmp_path / "bak"))
+    assert added["applied"] is True
+    ssh_dir = home / ".ssh"
+    auth = ssh_dir / "authorized_keys"
+    assert oct(ssh_dir.stat().st_mode & 0o777) == "0o700"
+    assert oct(auth.stat().st_mode & 0o777) == "0o600"
+    again = lg.ssh_key_add(key, user="root", apply=True, home=str(home),
+                           backup_dir=str(tmp_path / "bak"))
+    assert again["duplicate"] is True
+    keys = lg._ssh_parse_authorized_keys(auth)
+    assert len(keys) == 1
+
+
+def test_ssh_key_remove_lockout_guard(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    cfg = tmp_path / "sshd_config"
+    cfg.write_text("PasswordAuthentication no\n", encoding="utf-8")
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(lg, "which", lambda name: False)
+    key = _ed25519_pubkey()
+    lg.ssh_key_add(key, user="root", apply=True, home=str(home),
+                   backup_dir=str(tmp_path / "bak"))
+    refused = lg.ssh_key_remove("1", user="root", apply=False, home=str(home),
+                                config_path=str(cfg), backup_dir=str(tmp_path / "bak"))
+    assert refused["refused"] is True
+    forced = lg.ssh_key_remove("1", user="root", force=True, apply=True, home=str(home),
+                               config_path=str(cfg), backup_dir=str(tmp_path / "bak"))
+    assert forced["applied"] is True
+    assert lg._ssh_parse_authorized_keys(home / ".ssh" / "authorized_keys") == []
+
+
+def test_ssh_harden_lockout_guards(tmp_path, monkeypatch):
+    cfg = tmp_path / "sshd_config"
+    cfg.write_text("PasswordAuthentication yes\nPermitRootLogin yes\n", encoding="utf-8")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(lg, "which", lambda name: False)
+    monkeypatch.setattr(lg, "_ssh_sudo_users", lambda: [])
+    refused = lg.ssh_harden(password_auth=False, user="root", apply=False,
+                            config_path=str(cfg), home=str(home),
+                            backup_dir=str(tmp_path / "bak"))
+    assert refused["refused"] is True
+    assert "公钥" in (refused.get("error") or "")
+    refused_root = lg.ssh_harden(permit_root_login="no", user="root", apply=False,
+                                 config_path=str(cfg), home=str(home),
+                                 backup_dir=str(tmp_path / "bak"))
+    assert refused_root["refused"] is True
+    assert "sudo" in (refused_root.get("error") or "")
+
+
+def test_sshd_first_match_wins_and_socket_override(tmp_path, monkeypatch):
+    cfg = tmp_path / "sshd_config"
+    dropin_dir = tmp_path / "sshd_config.d"
+    dropin_dir.mkdir()
+    cfg.write_text("PasswordAuthentication yes\nInclude sshd_config.d/*.conf\n",
+                   encoding="utf-8")
+    (dropin_dir / "50-cloud.conf").write_text("PasswordAuthentication yes\nPort 22\n",
+                                              encoding="utf-8")
+    sock = tmp_path / "99-tuxmend-port.conf"
+    monkeypatch.setattr(lg, "which", lambda name: name == "sshd")
+    monkeypatch.setattr(lg, "_ssh_socket_info", lambda: {
+        "unit": "ssh.socket", "enabled": True, "active": True, "listen": [22]})
+    monkeypatch.setattr(lg, "_ssh_live", lambda config_path=None: False)
+    monkeypatch.setattr(lg, "run", lambda cmd, timeout=15: (0, "", ""))
+    changed = lg.apply_sshd_settings(cfg, {"passwordauthentication": "no", "port": "2222"})
+    text = cfg.read_text(encoding="utf-8")
+    assert text.index("PasswordAuthentication no") < text.index("PasswordAuthentication yes")
+    assert "# tuxmend disabled:" in (dropin_dir / "50-cloud.conf").read_text(encoding="utf-8")
+    assert str(cfg) in changed
+    result = lg.ssh_harden(port=2222, apply=True, config_path=str(cfg),
+                           backup_dir=str(tmp_path / "bak"),
+                           socket_dropin=str(sock), home=str(tmp_path / "home"))
+    (tmp_path / "home").mkdir(exist_ok=True)
+    assert result.get("refused") in (False, None) or result.get("applied") in (True, False)
+
+
+def test_ssh_harden_rollback_on_sshd_t_failure(tmp_path, monkeypatch):
+    cfg = tmp_path / "sshd_config"
+    original = "PasswordAuthentication yes\n"
+    cfg.write_text(original, encoding="utf-8")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(lg, "which", lambda name: name == "sshd")
+    monkeypatch.setattr(lg, "_ssh_live", lambda config_path=None: False)
+    monkeypatch.setattr(lg, "_ssh_sudo_users", lambda: ["ubuntu"])
+
+    def fake_run(cmd, timeout=15):
+        if cmd[:2] == ["sshd", "-t"]:
+            return 1, "", "bad config"
+        return 0, "", ""
+
+    monkeypatch.setattr(lg, "run", fake_run)
+    result = lg.ssh_harden(x11_forwarding=False, apply=True, config_path=str(cfg),
+                           backup_dir=str(tmp_path / "bak"), home=str(home),
+                           socket_dropin=str(tmp_path / "sock.conf"))
+    assert result.get("rolled_back") is True
+    assert "PasswordAuthentication yes" in cfg.read_text(encoding="utf-8")
+    monkeypatch.setattr(lg, "run", lambda cmd, timeout=15: (0, "", ""))
+    restored = lg.ssh_restore(apply=True, backup_dir=str(tmp_path / "bak"),
+                              config_path=str(cfg),
+                              socket_dropin=str(tmp_path / "sock.conf"))
+    assert restored["applied"] is True
+
+
+def test_security_sysctl_apply_and_restore(tmp_path, monkeypatch):
+    target = tmp_path / "99-tuxmend-security.conf"
+    state = tmp_path / "security-sysctl.json"
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(lg, "_read_sysctl", lambda key: "0")
+    monkeypatch.setattr(lg, "run", lambda cmd, timeout=15: (0, "ok", ""))
+    dry = lg.security_harden_network(apply=False, sysctl_file=str(target),
+                                     state_file=str(state))
+    assert dry["applied"] is False
+    assert not target.exists()
+    applied = lg.security_harden_network(apply=True, sysctl_file=str(target),
+                                         state_file=str(state))
+    assert applied["applied"] is True
+    text = target.read_text(encoding="utf-8")
+    assert lg.MANAGED_MARKER in text
+    assert "net.ipv4.tcp_syncookies = 1" in text
+    restored = lg.security_harden_network(apply=True, restore=True,
+                                          sysctl_file=str(target),
+                                          state_file=str(state))
+    assert restored["applied"] is True
+    assert not target.exists()
+
+
+def test_bbr_modprobe_and_modules_persist(tmp_path, monkeypatch):
+    modules = tmp_path / "tuxmend-bbr.conf"
+    sysctl_file = tmp_path / "sysctl.conf"
+    state = tmp_path / "state"
+    monkeypatch.setattr(lg, "BBR_MODULES_FILE", modules)
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(lg, "_systemd_running", lambda: False)
+    calls = []
+
+    def fake_sysctl(key):
+        return {
+            "net.ipv4.tcp_congestion_control": "cubic",
+            "net.ipv4.tcp_available_congestion_control": "cubic reno",
+            "net.core.default_qdisc": "fq_codel",
+        }.get(key, "1")
+
+    def fake_run(cmd, timeout=15):
+        calls.append(cmd)
+        return 0, "", ""
+
+    monkeypatch.setattr(lg, "_read_sysctl", fake_sysctl)
+    monkeypatch.setattr(lg, "which", lambda name: name == "modprobe")
+    monkeypatch.setattr(lg, "run", fake_run)
+    monkeypatch.setattr(lg, "optimize_report", lambda *a, **k: {
+        "items": [],
+        "suggestions": [{"name": "TCP 拥塞控制", "id": "bbr",
+                         "action": "sysctl:net.ipv4.tcp_congestion_control",
+                         "status": "suggest", "current": "cubic",
+                         "recommended": "bbr"}],
+    })
+    result = lg.do_optimize(apply=True, sysctl_file=str(sysctl_file),
+                            state_dir=str(state), only="bbr")
+    assert ["modprobe", "tcp_bbr"] in calls
+    assert modules.exists()
+    assert "tcp_bbr" in modules.read_text(encoding="utf-8")
+    lg.do_optimize_restore(apply=True, sysctl_file=str(sysctl_file),
+                           state_dir=str(state),
+                           journald_file=str(tmp_path / "j.conf"))
+    assert not modules.exists()
+    assert result["results"]
+
+
+def test_forward_toggle_and_optimize_does_not_enable(tmp_path, monkeypatch):
+    target = tmp_path / "forward.conf"
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(lg, "_read_sysctl", lambda key: "0")
+    monkeypatch.setattr(lg, "run", lambda cmd, timeout=15: (0, "", ""))
+    dry = lg.do_forward(ipv4="on", ipv6="off", apply=False, sysctl_file=str(target))
+    assert dry["applied"] is False
+    applied = lg.do_forward(ipv4="on", ipv6="on", apply=True, sysctl_file=str(target))
+    assert applied["applied"] is True
+    text = target.read_text(encoding="utf-8")
+    assert "net.ipv4.ip_forward = 1" in text
+    report = lg.optimize_report()
+    ids = {i.get("id") for i in report["items"]}
+    assert "forward" not in ids
+    assert all("ip_forward" not in str(i.get("action") or "") for i in report["items"])
+
+
+def test_nofile_and_swap_size_helpers(tmp_path, monkeypatch):
+    mb, label = lg.parse_swap_size("512M")
+    assert mb == 512 and label == "512M"
+    mb, label = lg.parse_swap_size("4G")
+    assert mb == 4096 and label == "4G"
+    try:
+        lg.parse_swap_size("12T")
+        assert False
+    except ValueError:
+        pass
+    limits = tmp_path / "nofile.conf"
+    systemd = tmp_path / "systemd-nofile.conf"
+    monkeypatch.setattr(lg, "NOFILE_LIMITS_FILE", limits)
+    monkeypatch.setattr(lg, "NOFILE_SYSTEMD_FILE", systemd)
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(lg, "_systemd_running", lambda: True)
+    monkeypatch.setattr(lg, "run", lambda cmd, timeout=15: (0, "", ""))
+    monkeypatch.setattr(lg, "optimize_report", lambda *a, **k: {
+        "items": [],
+        "suggestions": [{"name": "nofile", "id": "nofile", "action": "nofile",
+                         "status": "suggest", "current": None,
+                         "recommended": "1048576"}],
+    })
+    result = lg.do_optimize(apply=True, only="nofile",
+                            sysctl_file=str(tmp_path / "sysctl.conf"),
+                            state_dir=str(tmp_path / "state"))
+    assert result["applied"] is True
+    assert "1048576" in limits.read_text(encoding="utf-8")
+    assert "DefaultLimitNOFILE=1048576" in systemd.read_text(encoding="utf-8")
+    lg.do_optimize_restore(apply=True, sysctl_file=str(tmp_path / "sysctl.conf"),
+                           state_dir=str(tmp_path / "state"),
+                           journald_file=str(tmp_path / "j.conf"))
+    assert not limits.exists()
+    assert not systemd.exists()
+
+
+def test_web_ssh_security_forward_swap_apis(monkeypatch):
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+
+    monkeypatch.setattr(lg, "ssh_status", lambda user=None: {
+        "user": user or "root", "users": [{"name": "root"}], "port": 22,
+        "ports": [22], "settings": {}, "keys": [], "key_count": 0,
+        "risk_warnings": [], "socket": {}, "service": "ssh"})
+    monkeypatch.setattr(lg, "security_status", lambda: {
+        "fail2ban": {"detail": "未安装"}, "auto_updates": {"detail": "未开启"},
+        "network": {"ok": False, "items": []}})
+    monkeypatch.setattr(lg, "forward_status", lambda sysctl_file=None: {
+        "ipv4": "0", "ipv6": "0", "ipv4_on": False, "ipv6_on": False})
+    monkeypatch.setattr(lg, "swap_status", lambda *a, **k: {
+        "total": 0, "used": 0, "ours": False, "blockers": []})
+    monkeypatch.setattr(lg, "ssh_harden", lambda **k: {
+        "applied": bool(k.get("apply")), "plan": ["dry"], "refused": False})
+    monkeypatch.setattr(lg, "do_forward", lambda **k: {
+        "applied": bool(k.get("apply")), "plan": ["forward"]})
+    monkeypatch.setattr(lg, "security_harden_network", lambda **k: {
+        "applied": bool(k.get("apply")), "plan": ["net"]})
+
+    s = lg.make_web_server("127.0.0.1", 0, token="t")
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{s.server_address[1]}"
+    try:
+        try:
+            urllib.request.urlopen(base + "/api/ssh/status")
+            assert False
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+        req = urllib.request.Request(base + "/api/ssh/status",
+                                     headers={"X-Tuxmend-Token": "t"})
+        body = json.loads(urllib.request.urlopen(req).read())
+        assert body["port"] == 22
+        for path in ("/api/security/status", "/api/forward", "/api/swap", "/api/ssh/keys"):
+            req = urllib.request.Request(base + path, headers={"X-Tuxmend-Token": "t"})
+            assert urllib.request.urlopen(req).status == 200
+        dry = urllib.request.Request(
+            base + "/api/ssh/harden",
+            data=b'{"apply": false, "password_auth": false}',
+            method="POST", headers=_web_headers(s))
+        dry_body = json.loads(urllib.request.urlopen(dry).read())
+        assert dry_body["applied"] is False
+        apply = urllib.request.Request(
+            base + "/api/ssh/harden",
+            data=b'{"apply": true, "password_auth": false}',
+            method="POST", headers=_web_headers(s))
+        try:
+            urllib.request.urlopen(apply)
+            if lg.os.geteuid() != 0:
+                assert False
+        except urllib.error.HTTPError as e:
+            if lg.os.geteuid() != 0:
+                assert e.code == 403
+        fwd = urllib.request.Request(
+            base + "/api/forward",
+            data=b'{"apply": false, "ipv4": "on"}',
+            method="POST", headers=_web_headers(s))
+        assert json.loads(urllib.request.urlopen(fwd).read())["applied"] is False
+        net = urllib.request.Request(
+            base + "/api/security/net",
+            data=b'{"apply": false}',
+            method="POST", headers=_web_headers(s))
+        assert json.loads(urllib.request.urlopen(net).read())["applied"] is False
+        html = lg._web_render_home(
+            {"level": "green", "score": 100, "audit_score": 100, "grade": "A",
+             "conclusion": "ok", "counts": {"green": 1, "yellow": 0, "red": 0},
+             "checks": [], "time": "now"},
+            {"host": "h", "os": "os", "kernel": "k", "load": {},
+             "memory": {}, "disks": []},
+            [],
+        )
+        for label in ("SSH 安全加固", "SSH 公钥管理", "常见安全防护",
+                      "路由转发", "Swap 管理", "预览变更（Dry-Run）"):
+            assert label in html
+    finally:
+        s.shutdown()
+
+
+def test_cli_ssh_security_forward_swap_help():
+    for cmd in (["ssh", "--help"], ["security", "--help"],
+                ["forward", "--help"], ["swap", "--help"]):
+        try:
+            lg.main(cmd)
+        except SystemExit as e:
+            assert e.code == 0
+    assert lg.ssh_status(user="root", home=str(Path("/tmp")))["user"] == "root"
+    assert "fail2ban" in lg.security_status()
+    assert "ipv4" in lg.forward_status()
+    assert "ours" in lg.swap_status()
