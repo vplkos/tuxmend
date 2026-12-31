@@ -7241,6 +7241,87 @@ def _config_dirs(home=None):
     return dirs
 
 
+def _uninstall_homes(home=None):
+    """卸载时要看的家目录：显式 home，否则当前用户，root 时再加上 sudo 原用户。"""
+    homes = [Path(home).expanduser()] if home else [Path.home()]
+    if not home and os.geteuid() == 0 and os.environ.get("SUDO_USER"):
+        user = os.environ["SUDO_USER"]
+        if re.fullmatch(r"[a-z_][a-z0-9_-]*", user):
+            try:
+                import pwd
+                homes.append(Path(pwd.getpwnam(user).pw_dir))
+            except (KeyError, ImportError):
+                pass
+    uniq = []
+    for h in homes:
+        if h not in uniq:
+            uniq.append(h)
+    return uniq
+
+
+def _tmd_alias_is_ours(alias, expected_bins):
+    """tmd 只有在它是指向 tuxmend 的符号链接时才算本工具的别名。"""
+    alias = Path(alias)
+    if not alias.is_symlink():
+        return False
+    try:
+        raw = os.readlink(alias)
+    except OSError:
+        return False
+    # 安装脚本写入的相对链接：同目录 tuxmend
+    if raw == "tuxmend":
+        return True
+    expected = []
+    for item in expected_bins:
+        p = Path(item)
+        expected.append(p)
+        try:
+            expected.append(p.resolve())
+        except OSError:
+            pass
+    raw_path = Path(raw)
+    if raw_path.is_absolute():
+        for p in expected:
+            if raw_path == p:
+                return True
+            try:
+                if raw_path.resolve() == Path(p).resolve():
+                    return True
+            except OSError:
+                pass
+    try:
+        resolved = alias.resolve()
+    except OSError:
+        return False
+    sibling = alias.parent / "tuxmend"
+    for p in expected + [sibling, Path("/usr/local/bin/tuxmend")]:
+        try:
+            if resolved == Path(p).resolve() or resolved == Path(p):
+                return True
+        except OSError:
+            if resolved == Path(p):
+                return True
+    return False
+
+
+def _tmd_alias_candidates(binary=None, home=None):
+    """默认查 /usr/local/bin/tmd 和 ~/.local/bin/tmd；测试传入 binary 时只看同目录，避免误伤真机。"""
+    paths = []
+    if binary:
+        paths.append(Path(binary).parent / "tmd")
+        if home:
+            paths.append(Path(home).expanduser() / ".local" / "bin" / "tmd")
+    else:
+        paths.append(Path("/usr/local/bin/tmd"))
+        for h in _uninstall_homes(home):
+            paths.append(h / ".local" / "bin" / "tmd")
+    uniq = []
+    for p in paths:
+        if p not in uniq:
+            uniq.append(p)
+    return uniq
+
+
 def uninstall_plan(keep_config=False, home=None, binary=None, unit_dir=None,
                    sysctl_file=None, state_dir=None, log_file=None):
     unit_dir = Path(unit_dir or UNIT_DIR)
@@ -7292,6 +7373,18 @@ def uninstall_plan(keep_config=False, home=None, binary=None, unit_dir=None,
                         "exists": b.exists() or b.is_symlink(),
                         "needs_root": str(b).startswith(("/usr/", "/etc/", "/var/")),
                         "kind": "binary", "ours": ours})
+    expected_bins = list(binaries) + [Path("/usr/local/bin/tuxmend")]
+    for alias in _tmd_alias_candidates(binary=binary, home=home):
+        exists = alias.exists() or alias.is_symlink()
+        if not exists:
+            continue
+        ours = _tmd_alias_is_ours(alias, expected_bins + [alias.parent / "tuxmend"])
+        entries.append({"path": str(alias),
+                        "label": "tmd 简写命令（指向 tuxmend 的符号链接）"
+                        if ours else "已存在的 tmd（不是 tuxmend 别名，拒绝删除）",
+                        "exists": True,
+                        "needs_root": str(alias).startswith(("/usr/", "/etc/", "/var/")),
+                        "kind": "alias", "ours": ours})
     if not keep_config:
         for d in _config_dirs(home):
             entries.append({"path": str(d),
@@ -7375,16 +7468,25 @@ def do_uninstall(apply=False, keep_config=False, **paths):
                            + ("；".join(skipped)))
         return result
     # 3) 文件/目录（binary 最后删，免得删了自己还没干完活）
-    order = {"sysctl": 0, "journald": 0, "state": 1, "file": 2, "config": 3, "binary": 4}
+    order = {"sysctl": 0, "journald": 0, "state": 1, "file": 2, "config": 3,
+             "alias": 4, "binary": 5}
+    expected_bins = [Path(paths["binary"])] if paths.get("binary") else [Path("/usr/local/bin/tuxmend")]
+    expected_bins.append(Path("/usr/local/bin/tuxmend"))
     for e in sorted((x for x in plan["entries"] if x["kind"] != "unit"),
                     key=lambda x: order.get(x["kind"], 9)):
         p = Path(e["path"])
         if not e["exists"]:
             continue
-        if e["kind"] in ("binary", "sysctl", "journald") and not e.get("ours"):
+        if e["kind"] in ("binary", "sysctl", "journald", "alias") and not e.get("ours"):
             result["results"].append(
                 {"step": f"删 {p}", "code": 1,
                  "output": "不是 tuxmend 管理的文件，拒绝删除"})
+            continue
+        if e["kind"] == "alias" and not _tmd_alias_is_ours(
+                p, expected_bins + [p.parent / "tuxmend"]):
+            result["results"].append(
+                {"step": f"删 {p}", "code": 1,
+                 "output": "不是指向 tuxmend 的 tmd 符号链接，拒绝删除"})
             continue
         if e["needs_root"] and not is_root:
             skipped.append(f"{p}（需 sudo）")

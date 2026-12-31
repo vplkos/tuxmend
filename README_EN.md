@@ -26,7 +26,7 @@ tuxmend is a single-file Python 3 tool for inspecting a Linux server, naming the
 
 | Capability | What it does |
 |---|---|
-| Single file, no packages | Uses only the Python 3 standard library. Copy `linux_guardian.py` and run it. After install, the command is `tuxmend`. |
+| Single file, no packages | Uses only the Python 3 standard library. Copy `linux_guardian.py` and run it. After install, the command is `tuxmend`, with the short alias `tmd`. |
 | Dry-run and two-step confirmation | Commands that change the system print a plan unless you pass `--apply`. The web panel previews first, then asks you to confirm. |
 | Interactive terminal repair | `sudo tuxmend doctor -i` or `sudo tuxmend fix` walks remaining findings one by one. You can skip items. Each successful change refreshes the live score. |
 | Five-category web panel | `tuxmend web` binds to `127.0.0.1:8765` by default and groups work into Overview, Maintenance, Performance, Security, and Ops. |
@@ -89,7 +89,7 @@ sudo tuxmend web
 2. After you read the findings, run `sudo tuxmend doctor -i` or `sudo tuxmend fix` to repair items one by one.
 3. Open `sudo tuxmend web` when you want the local operations panel.
 
-`tuxmend --version` prints the installed version.
+After install, the short alias `tmd` is also available, for example `tmd doctor`, `sudo tmd fix`, and `sudo tmd web`. `tuxmend --version` or `tmd --version` prints the installed version.
 
 ## Recommended Workflow
 
@@ -418,11 +418,11 @@ sudo tuxmend uninstall --apply
 sudo tuxmend uninstall --apply --keep-config
 ```
 
-- Removes managed systemd units, the optimize sysctl file after restoring runtime values, `/etc/systemd/journald.conf.d/99-tuxmend.conf`, fstrim if tuxmend enabled it, the marked swapfile that tuxmend created, `/usr/local/bin/tuxmend`, `~/.config/tuxmend` (including the original sudo user), `/var/lib/tuxmend`, and the log file.
+- Removes managed systemd units, the optimize sysctl file after restoring runtime values, `/etc/systemd/journald.conf.d/99-tuxmend.conf`, fstrim if tuxmend enabled it, the marked swapfile that tuxmend created, `/usr/local/bin/tuxmend`, the `/usr/local/bin/tmd` alias when it is a symlink to that binary, `~/.config/tuxmend` (including the original sudo user), `/var/lib/tuxmend`, and the log file.
 - Leaves timestamped `.bak-*` files, packages installed by `init`, firewall/DNS/timezone changes, the git checkout, and other users' config directories.
-- Refuses to delete a binary without the tuxmend marker, or a unit/file that tuxmend does not manage.
+- Refuses to delete a binary without the tuxmend marker, or a unit/file that tuxmend does not manage. A regular file or unrelated symlink at `/usr/local/bin/tmd` is left in place.
 - `--keep-config` keeps `~/.config/tuxmend`.
-- A user install at `~/.local/bin/tuxmend`, or a custom install directory, is not removed by uninstall. Delete that binary yourself.
+- A user install at `~/.local/bin/tuxmend`, or a custom install directory, is not removed by uninstall. Delete that binary yourself. If `~/.local/bin/tmd` is a symlink to `tuxmend` in the same directory, uninstall includes that alias in the plan and removes it.
 
 </details>
 

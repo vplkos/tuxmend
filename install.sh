@@ -5,6 +5,7 @@ set -eu
 TUXMEND_REF="${TUXMEND_REF:-main}"
 TUXMEND_INSTALL_DIR="${TUXMEND_INSTALL_DIR:-}"
 TUXMEND_SHA256="${TUXMEND_SHA256:-}"
+TUXMEND_SOURCE="${TUXMEND_SOURCE:-}"
 USER_INSTALL=0
 TMPDIR_INSTALL=""
 
@@ -38,6 +39,7 @@ Environment:
   TUXMEND_REF          Git ref to download (default: main)
   TUXMEND_INSTALL_DIR  Custom install directory
   TUXMEND_SHA256       Optional SHA-256 checksum of linux_guardian.py
+  TUXMEND_SOURCE       Optional local linux_guardian.py to install instead of downloading
 EOF
 }
 
@@ -124,8 +126,16 @@ tolower() {
 TMPDIR_INSTALL=$(mktemp -d "${TMPDIR:-/tmp}/tuxmend-install.XXXXXX")
 TMPFILE=$(mktemp "${TMPDIR_INSTALL}/linux_guardian.py.XXXXXX")
 
-printf '%s\n' "Downloading ${URL}"
-fetch "${URL}" "${TMPFILE}"
+if [ -n "${TUXMEND_SOURCE}" ]; then
+    if [ ! -f "${TUXMEND_SOURCE}" ] || [ -L "${TUXMEND_SOURCE}" ]; then
+        die "TUXMEND_SOURCE must be a regular file: ${TUXMEND_SOURCE}"
+    fi
+    printf '%s\n' "Using local source ${TUXMEND_SOURCE}"
+    cp "${TUXMEND_SOURCE}" "${TMPFILE}"
+else
+    printf '%s\n' "Downloading ${URL}"
+    fetch "${URL}" "${TMPFILE}"
+fi
 
 if [ ! -s "${TMPFILE}" ]; then
     die "downloaded file is empty"
@@ -189,6 +199,29 @@ fi
 mv -f "${STAGE}" "${DEST}"
 STAGE=""
 
+ALIAS="${INSTALL_DIR}/tmd"
+ALIAS_OK=0
+if [ ! -e "${ALIAS}" ] && [ ! -L "${ALIAS}" ]; then
+    ALIAS_OK=1
+elif [ -L "${ALIAS}" ]; then
+    if need_cmd readlink; then
+        ALIAS_TARGET=$(readlink "${ALIAS}")
+        if [ "${ALIAS_TARGET}" = "tuxmend" ] || [ "${ALIAS_TARGET}" = "${DEST}" ]; then
+            ALIAS_OK=1
+        fi
+    fi
+fi
+
+if [ "${ALIAS_OK}" -eq 1 ]; then
+    if [ -L "${ALIAS}" ]; then
+        rm -f "${ALIAS}"
+    fi
+    ln -s tuxmend "${ALIAS}"
+    printf '%s\n' "Alias: tmd -> tuxmend"
+else
+    printf '%s\n' "Note: skipping tmd alias; ${ALIAS} already exists and is not a tuxmend symlink."
+fi
+
 printf '%s\n' "Installed: ${DEST}"
 "${DEST}" --version
 
@@ -204,6 +237,11 @@ printf '\n%s\n' "Next steps:"
 printf '%s\n' "  tuxmend doctor"
 printf '%s\n' "  sudo tuxmend doctor -i"
 printf '%s\n' "  sudo tuxmend web"
+if [ "${ALIAS_OK}" -eq 1 ]; then
+    printf '%s\n' "  tmd doctor"
+    printf '%s\n' "  sudo tmd fix"
+    printf '%s\n' "  sudo tmd web"
+fi
 if [ "${DEST}" = "/usr/local/bin/tuxmend" ]; then
     printf '%s\n' "  sudo tuxmend uninstall --apply"
 else
