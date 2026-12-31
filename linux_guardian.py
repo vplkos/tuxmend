@@ -80,8 +80,27 @@ def _atomic_write(path, text, mode=0o644):
     os.replace(tmp, p)
 
 
+def which_path(name):
+    """解析可执行文件：先 PATH，再补查 /usr/sbin 与 /sbin。"""
+    found = shutil.which(name)
+    if found:
+        return found
+    for prefix in ("/usr/sbin", "/sbin", "/usr/bin", "/bin"):
+        candidate = Path(prefix) / name
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
 def which(name):
-    return shutil.which(name) is not None
+    return which_path(name) is not None
+
+
+def _sysctl_bin():
+    return which_path("sysctl")
 
 
 def human(n):
@@ -1544,11 +1563,16 @@ def security_harden_network(apply=False, restore=False, sysctl_file=None,
                 result.update(refused=True, error=f"{target} 不是 tuxmend 管理的，拒绝删除")
                 return result
             target.unlink()
-        for key, value in (originals.get("originals") or {}).items():
-            if key in SECURITY_NET_SYSCTL and value is not None:
-                code, out, err = run(["sysctl", "-w", f"{key}={value}"])
-                result["results"].append({"step": f"还原 {key}", "code": code,
-                                          "output": (out or err)[-200:]})
+        sysctl = _sysctl_bin()
+        pending = [(key, value) for key, value in (originals.get("originals") or {}).items()
+                   if key in SECURITY_NET_SYSCTL and value is not None]
+        if pending and not sysctl:
+            result.update(applied=False, error="找不到 sysctl（已查 PATH、/usr/sbin、/sbin）")
+            return result
+        for key, value in pending:
+            code, out, err = run([sysctl, "-w", f"{key}={value}"])
+            result["results"].append({"step": f"还原 {key}", "code": code,
+                                      "output": (out or err)[-200:]})
         result["applied"] = True
         return result
     result["plan"] = [f"写入 {target}"] + [
@@ -1582,16 +1606,19 @@ def security_harden_network(apply=False, restore=False, sysctl_file=None,
         lines += [f"{k} = {v}" for k, v in SECURITY_NET_SYSCTL.items()]
         target.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(target, "\n".join(lines) + "\n", mode=0o644)
-        if which("sysctl"):
-            code, out, err = run(["sysctl", "-p", str(target)], timeout=30)
-            result["results"].append({"step": f"sysctl -p {target}", "code": code,
-                                      "output": (out or err)[-200:]})
-            if code != 0:
-                for key, value in originals.items():
-                    if key in SECURITY_NET_SYSCTL and value is not None:
-                        run(["sysctl", "-w", f"{key}={value}"])
-                result["error"] = "sysctl -p 失败，已尝试还原运行时值"
-                return result
+        sysctl = _sysctl_bin()
+        if not sysctl:
+            result.update(applied=False, error="找不到 sysctl（已查 PATH、/usr/sbin、/sbin）")
+            return result
+        code, out, err = run([sysctl, "-p", str(target)], timeout=30)
+        result["results"].append({"step": f"sysctl -p {target}", "code": code,
+                                  "output": (out or err)[-200:]})
+        if code != 0:
+            for key, value in originals.items():
+                if key in SECURITY_NET_SYSCTL and value is not None:
+                    run([sysctl, "-w", f"{key}={value}"])
+            result["error"] = "sysctl -p 失败，已尝试还原运行时值"
+            return result
         result["applied"] = True
     except OSError as e:
         result["error"] = str(e)
@@ -9734,6 +9761,10 @@ def do_uninstall(apply=False, keep_config=False, **paths):
         p = Path(e["path"])
         if not e["exists"]:
             continue
+        if not (p.exists() or p.is_symlink()):
+            result["results"].append({"step": f"删 {p}", "code": 0,
+                                      "output": "还原时已删除"})
+            continue
         if e["kind"] in ("binary", "sysctl", "journald", "managed", "alias") and not e.get("ours"):
             result["results"].append(
                 {"step": f"删 {p}", "code": 1,
@@ -9765,6 +9796,9 @@ def do_uninstall(apply=False, keep_config=False, **paths):
                 p.unlink()
             result["results"].append({"step": f"删 {p}", "code": 0,
                                       "output": "已删除"})
+        except FileNotFoundError:
+            result["results"].append({"step": f"删 {p}", "code": 0,
+                                      "output": "还原时已删除"})
         except OSError as exc:
             result["results"].append({"step": f"删 {p}", "code": 1,
                                       "output": str(exc)})

@@ -2173,8 +2173,9 @@ def test_security_net_keeps_first_originals_and_scoped_sysctl(tmp_path, monkeypa
     first = lg.security_harden_network(apply=True, sysctl_file=str(target),
                                        state_file=str(state))
     assert first["applied"] is True
-    assert ["sysctl", "-p", str(target)] in calls
-    assert ["sysctl", "--system"] not in calls
+    assert any(Path(cmd[0]).name == "sysctl" and cmd[1:] == ["-p", str(target)]
+               for cmd in calls)
+    assert not any("--system" in cmd for cmd in calls)
     values["net.ipv4.tcp_syncookies"] = "1"
     second = lg.security_harden_network(apply=True, sysctl_file=str(target),
                                         state_file=str(state))
@@ -2204,8 +2205,51 @@ def test_uninstall_restores_security_sysctl(tmp_path, monkeypatch):
         sysctl_file=str(tmp_path / "opt.conf"), state_dir=str(tmp_path / "state"),
         log_file=str(tmp_path / "log"),
         security_sysctl_file=str(target), security_state_file=str(state))
-    assert ["sysctl", "-w", "net.ipv4.tcp_syncookies=0"] in calls
+    assert any(Path(cmd[0]).name == "sysctl" and cmd[1:] == ["-w", "net.ipv4.tcp_syncookies=0"]
+               for cmd in calls)
     assert result["results"]
+
+
+def test_uninstall_after_security_net_exits_cleanly(tmp_path, monkeypatch):
+    target = tmp_path / "99-tuxmend-security.conf"
+    state = tmp_path / "security-sysctl.json"
+    monkeypatch.setattr(lg, "SECURITY_SYSCTL_FILE", target)
+    monkeypatch.setattr(lg, "SECURITY_SYSCTL_STATE", state)
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(lg, "_systemd_running", lambda: False)
+    monkeypatch.setattr(lg, "_read_sysctl", lambda key: "0")
+    monkeypatch.setattr(lg, "run", lambda cmd, timeout=15: (0, "ok", ""))
+    applied = lg.security_harden_network(apply=True, sysctl_file=str(target),
+                                         state_file=str(state))
+    assert applied["applied"] is True and target.exists()
+    home = tmp_path / "home"
+    (home / ".config" / "tuxmend").mkdir(parents=True)
+    unit_dir = tmp_path / "units"
+    unit_dir.mkdir()
+    binary = tmp_path / "tuxmend"
+    binary.write_text("# tuxmend（Linux 安全管家）\n", encoding="utf-8")
+    result = lg.do_uninstall(
+        apply=True, home=str(home), binary=str(binary), unit_dir=str(unit_dir),
+        sysctl_file=str(tmp_path / "opt.conf"), state_dir=str(tmp_path / "state"),
+        log_file=str(tmp_path / "log"),
+        security_sysctl_file=str(target), security_state_file=str(state))
+    assert result.get("error") in (None, "")
+    assert result["applied"] is True
+    assert not target.exists()
+    assert not any(r.get("code") for r in result["results"]
+                   if "99-tuxmend-security.conf" in str(r.get("step") or ""))
+
+
+def test_security_net_requires_sysctl(tmp_path, monkeypatch):
+    target = tmp_path / "99-tuxmend-security.conf"
+    state = tmp_path / "security-sysctl.json"
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(lg, "_read_sysctl", lambda key: "0")
+    monkeypatch.setattr(lg, "_sysctl_bin", lambda: None)
+    result = lg.security_harden_network(apply=True, sysctl_file=str(target),
+                                        state_file=str(state))
+    assert result["applied"] is False
+    assert "sysctl" in (result.get("error") or "")
 
 
 def test_ssh_status_missing_openssh(tmp_path):
