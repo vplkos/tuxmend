@@ -10,11 +10,13 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import ipaddress
 import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import socket
 import struct
@@ -24,15 +26,49 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 
 
 def run(cmd, timeout=15):
+    """只接受 argv 列表，禁止把字符串交给 shell，避免拼接注入。"""
+    if not isinstance(cmd, (list, tuple)) or not cmd:
+        return 1, "", "内部错误：命令必须是非空参数列表"
+    if not all(isinstance(x, str) for x in cmd):
+        return 1, "", "内部错误：命令参数必须是字符串"
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(list(cmd), capture_output=True, text=True, timeout=timeout)
         return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
     except Exception as e:  # noqa: BLE001
         return 1, "", str(e)
+
+
+def _atomic_write(path, text, mode=0o644):
+    """同目录临时文件 + O_EXCL/O_NOFOLLOW 写入后 replace，避免跟随符号链接。"""
+    p = Path(path)
+    if p.is_symlink():
+        raise OSError(f"{p} 是符号链接，拒绝写入")
+    tmp = p.with_name(p.name + ".tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if tmp.exists() or tmp.is_symlink():
+        if tmp.is_symlink() or not tmp.is_file():
+            raise OSError(f"临时文件 {tmp} 不是普通文件，拒绝写入")
+        tmp.unlink()
+    fd = os.open(str(tmp), flags, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    os.chmod(tmp, mode)
+    os.replace(tmp, p)
 
 
 def which(name):
@@ -145,14 +181,21 @@ def listening_ports():
     if which("ss"):
         _, out, _ = run(["ss", "-tulnp"])
         for line in out.splitlines()[1:]:
-            m = re.search(r":(\d+)\s", line)
-            if m:
-                proto = line.split()[0]
-                proc = ""
-                pm = re.search(r'users:\(\("([^"]+)"', line)
-                if pm:
-                    proc = pm.group(1)
-                ports.append({"proto": proto, "port": int(m.group(1)), "process": proc})
+            parts = line.split()
+            if len(parts) < 5 or parts[0] not in ("tcp", "udp"):
+                continue
+            local = parts[4]
+            if ":" not in local:
+                continue
+            _addr, _, port_s = local.rpartition(":")
+            if not port_s.isdigit():
+                continue
+            proto = parts[0]
+            proc = ""
+            pm = re.search(r'users:\(\("([^"]+)"', line)
+            if pm:
+                proc = pm.group(1)
+            ports.append({"proto": proto, "port": int(port_s), "process": proc})
     # 去重
     uniq = {(p["proto"], p["port"], p["process"]): p for p in ports}
     return sorted(uniq.values(), key=lambda x: (x["port"], x["proto"]))
@@ -186,9 +229,15 @@ def failed_logins(limit=200):
 
 def pending_updates():
     pm = pkg_manager()
-    if pm == "apt-get" and which("apt"):
-        _, out, _ = run(["apt", "list", "--upgradable"], timeout=30)
-        return max(0, len([l for l in out.splitlines() if "/" in l]))
+    if pm == "apt-get":
+        pending, _security, _pkgs = _apt_pending()
+        return pending
+    if pm in ("dnf", "yum"):
+        pending, _security, _pkgs = _dnf_pending(pm)
+        return pending
+    if pm == "pacman":
+        pending, _pkgs = _pacman_pending()
+        return pending
     return None
 
 
@@ -209,29 +258,103 @@ def monitor():
 
 
 # ---------- 安全巡检 ----------
-def check_sshd():
-    findings = []
-    cfg = Path("/etc/ssh/sshd_config")
-    if not cfg.exists():
-        return [{"item": "SSH 服务", "status": "info", "detail": "未发现 sshd_config"}]
+def _sshd_include_files(pattern, base_dir):
+    """展开 sshd Include；只接受落在 ssh 配置目录内的普通文件，防路径逃逸。"""
+    raw = str(pattern or "").strip().strip('"')
+    if not raw or "\x00" in raw:
+        return []
+    if not os.path.isabs(raw):
+        raw = str(Path(base_dir) / raw)
+    allowed = Path(base_dir).resolve()
+    out = []
+    for match in sorted(glob.glob(raw)):
+        p = Path(match)
+        try:
+            resolved = p.resolve()
+            resolved.relative_to(allowed)
+        except (OSError, ValueError):
+            continue
+        if resolved.is_file() and not p.is_symlink():
+            out.append(resolved)
+    return out
+
+
+def _sshd_config_lines(config_path, seen=None):
+    """按 sshd 读取顺序产出全局指令行（Include 就地展开，Match 之后忽略）。"""
+    path = Path(config_path)
+    seen = seen if seen is not None else set()
     try:
-        text = cfg.read_text(errors="ignore")
+        key = str(path.resolve())
     except OSError:
-        return [{"item": "SSH 配置", "status": "warn", "detail": "无权限读取 sshd_config（试试 sudo）"}]
+        key = str(path)
+    if key in seen:
+        return
+    seen.add(key)
+    try:
+        text = path.read_text(errors="ignore")
+    except OSError:
+        return
+    base = str(path.parent)
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        keyword = parts[0].lower()
+        if keyword == "match":
+            return
+        if keyword == "include" and len(parts) == 2:
+            for child in _sshd_include_files(parts[1], base):
+                yield from _sshd_config_lines(child, seen)
+            continue
+        yield line
+
+
+def _sshd_effective_settings(config_path="/etc/ssh/sshd_config"):
+    """优先 sshd -T（生效配置）；失败则解析 sshd_config 及 Include。先出现的值生效。"""
+    if which("sshd"):
+        code, out, _ = run(["sshd", "-T"], timeout=10)
+        if code == 0 and out:
+            active = {}
+            for line in out.splitlines():
+                parts = line.split(None, 1)
+                if len(parts) == 2:
+                    active[parts[0].lower()] = parts[1].strip()
+            if active:
+                return active, None
+    cfg = Path(config_path)
+    if not cfg.exists():
+        return None, "missing"
+    try:
+        cfg.read_text(errors="ignore")
+    except OSError:
+        return None, "denied"
     active = {}
-    for line in text.splitlines():
-        line = line.strip()
-        if line and not line.startswith("#"):
-            parts = line.split(None, 1)
-            if len(parts) == 2:
-                active[parts[0].lower()] = parts[1].strip()
-    if active.get("permitrootlogin", "").lower() in ("yes", ""):
+    for line in _sshd_config_lines(cfg):
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            key = parts[0].lower()
+            if key not in active:  # sshd 先取得的值生效
+                active[key] = parts[1].strip()
+    return active, None
+
+
+def check_sshd(config_path="/etc/ssh/sshd_config"):
+    findings = []
+    active, err = _sshd_effective_settings(config_path)
+    if err == "missing":
+        return [{"item": "SSH 服务", "status": "info", "detail": "未发现 sshd_config"}]
+    if err == "denied" or active is None:
+        return [{"item": "SSH 配置", "status": "warn", "detail": "无权限读取 sshd_config（试试 sudo）"}]
+    root = active.get("permitrootlogin", "").lower()
+    if root in ("yes", ""):
         findings.append({"item": "SSH root 登录", "status": "warn",
                          "detail": "PermitRootLogin 未禁用，建议 prohibit-password 或 no"})
     else:
         findings.append({"item": "SSH root 登录", "status": "ok",
                          "detail": f"PermitRootLogin={active['permitrootlogin']}"})
-    if active.get("passwordauthentication", "").lower() == "yes":
+    pwd = active.get("passwordauthentication", "").lower()
+    if pwd == "yes":
         findings.append({"item": "SSH 密码登录", "status": "warn",
                          "detail": "建议改密钥登录后关闭 PasswordAuthentication"})
     elif "passwordauthentication" in active:
@@ -243,23 +366,60 @@ def check_sshd():
     return findings
 
 
+def _firewall_audit_item():
+    """防火墙巡检：读不到状态时标 info，避免把 unknown 当成已开启。"""
+    if which("ufw"):
+        code, out, err = run(["ufw", "status"])
+        text = (out or err or "").strip()
+        low = text.lower()
+        if "status: active" in low:
+            return {"item": "防火墙", "status": "ok", "detail": "ufw: active"}
+        if "status: inactive" in low:
+            return {"item": "防火墙", "status": "warn", "detail": "ufw: inactive"}
+        if code != 0 or "root" in low or "permission" in low or "need to be root" in low:
+            return {"item": "防火墙", "status": "info",
+                    "detail": "ufw 已安装，但当前权限读不到状态（试试 sudo ufw status）"}
+        return {"item": "防火墙", "status": "warn",
+                "detail": "ufw: " + (text.splitlines()[0] if text else "unknown")}
+    if which("firewall-cmd"):
+        code, out, err = run(["firewall-cmd", "--state"])
+        state = (out or err or "").strip()
+        low = state.lower()
+        if low == "running":
+            return {"item": "防火墙", "status": "ok", "detail": "firewalld: running"}
+        if "not running" in low or low in ("not running", "notrunning"):
+            return {"item": "防火墙", "status": "warn", "detail": "firewalld: not running"}
+        return {"item": "防火墙", "status": "info",
+                "detail": "firewalld 已安装，但读不到状态："
+                          + (state or f"exit={code}") + "（试试 sudo firewall-cmd --state）"}
+    if which("nft"):
+        code, out, err = run(["nft", "list", "ruleset"], timeout=10)
+        text = (out or "").strip()
+        if code == 0:
+            if text:
+                return {"item": "防火墙", "status": "ok", "detail": "nftables 有规则"}
+            return {"item": "防火墙", "status": "warn", "detail": "nftables 规则为空"}
+        return {"item": "防火墙", "status": "info",
+                "detail": "nftables 已安装，但读不到规则（试试 sudo nft list ruleset）"}
+    if which("iptables"):
+        code, out, err = run(["iptables", "-S"], timeout=10)
+        if code == 0:
+            rules = [ln for ln in (out or "").splitlines() if ln.startswith("-A ")]
+            if rules:
+                return {"item": "防火墙", "status": "ok",
+                        "detail": f"iptables 有 {len(rules)} 条规则"}
+            return {"item": "防火墙", "status": "warn",
+                    "detail": "iptables 无自定义规则（仅默认策略）"}
+        return {"item": "防火墙", "status": "info",
+                "detail": "iptables 已安装，但读不到规则（试试 sudo iptables -S）"}
+    return {"item": "防火墙", "status": "warn",
+            "detail": "未发现 ufw/firewalld/nft/iptables"}
+
+
 def audit():
     items = []
     items += check_sshd()
-    # 防火墙
-    fw = None
-    if which("ufw"):
-        _, out, _ = run(["ufw", "status"])
-        fw = "ufw: " + ("active" if "Status: active" in out else "inactive/unknown")
-    elif which("firewall-cmd"):
-        _, out, _ = run(["firewall-cmd", "--state"])
-        fw = "firewalld: " + (out or "unknown")
-    elif which("nft"):
-        fw = "nftables 已安装（未深查规则）"
-    elif which("iptables"):
-        fw = "iptables 已安装（未深查规则）"
-    items.append({"item": "防火墙", "status": "ok" if fw and "inactive" not in fw else "warn",
-                  "detail": fw or "未发现 ufw/firewalld/nft/iptables"})
+    items.append(_firewall_audit_item())
     # fail2ban
     items.append({"item": "fail2ban", "status": "ok" if which("fail2ban-client") else "warn",
                   "detail": "已安装" if which("fail2ban-client") else "未安装，公网 SSH 建议装"})
@@ -296,8 +456,7 @@ def clean_plan():
     targets = [
         ("/var/cache/apt/archives", "apt 安装包缓存"),
         ("/var/cache/dnf", "dnf 缓存"),
-        ("/var/log/journal", "systemd 日志"),
-        (str(Path.home() / ".cache"), "用户缓存 ~/.cache"),
+        ("/var/log/journal", "systemd 日志（实际按 7 天 vacuum，不是整目录删除）"),
     ]
     for path, label in targets:
         size = dir_size(path)
@@ -319,14 +478,25 @@ def do_clean(apply=False):
         actions.append(["journalctl", "--vacuum-time=7d"])
     results = []
     if apply:
+        if os.geteuid() != 0:
+            return {"plan": plan, "reclaimable_estimate": total,
+                    "note": "不自动 autoremove（防误卸）；想卸先 apt-get -s autoremove 看清单",
+                    "actions": [" ".join(a) for a in actions],
+                    "applied": False, "results": [],
+                    "error": "需要 root：sudo tuxmend clean --apply"}
         for cmd in actions:
             code, out, err = run(cmd, timeout=300)
             results.append({"cmd": " ".join(cmd), "code": code,
                             "output": (out or err)[-500:]})
+    ok = apply and results and all(r["code"] == 0 for r in results)
+    if apply and not actions:
+        ok = True
     return {"plan": plan, "reclaimable_estimate": total,
-            "note": "不自动 autoremove（防误卸）；想卸先 apt-get -s autoremove 看清单",
+            "note": "不自动 autoremove（防误卸）；想卸先 apt-get -s autoremove 看清单。"
+                    "不自动清理 ~/.cache（里面常有应用数据）",
             "actions": [" ".join(a) for a in actions],
-            "applied": apply, "results": results}
+            "applied": bool(ok), "results": results,
+            "error": None if (not apply or ok) else "部分清理命令失败，看 results"}
 
 
 # ---------- 初始化 ----------
@@ -345,12 +515,39 @@ def init_plan():
         steps.append({"name": "装基础工具（升级后手动）", "cmd": "MANUAL:pacman -S curl wget vim htop git ufw fail2ban"})
     steps.append({"name": "时区设为 Asia/Shanghai", "cmd": "timedatectl set-timezone Asia/Shanghai"})
     steps.append({"name": "开启 NTP 对时", "cmd": "timedatectl set-ntp true"})
-    if which("ufw"):
+    # 计划阶段 ufw/firewalld 可能还没装上，不能用 which() 决定要不要这一步
+    if pm == "apt-get" or which("ufw"):
         steps.append({"name": "防火墙放行 SSH 并启用",
                       "cmd": "UFW_SSH"})
+    elif pm in ("dnf", "yum") or which("firewall-cmd"):
+        steps.append({"name": "firewalld 放行 SSH 并启用",
+                      "cmd": "FIREWALLD_SSH"})
     steps.append({"name": "SSH 加固（改前备份 sshd_config）",
                   "cmd": "PermitRootLogin prohibit-password（手动确认密钥能登录后再关密码登录）"})
     return steps
+
+
+def _ssh_listen_ports():
+    """收集当前 SSH 端口：监听进程、SSH_CONNECTION、sshd -T、sshd_config。"""
+    ports = {x["port"] for x in listening_ports()
+             if x["process"] in ("sshd", "ssh")}
+    conn = os.environ.get("SSH_CONNECTION", "").split()
+    if len(conn) == 4 and conn[3].isdigit():
+        ports.add(int(conn[3]))
+    if which("sshd"):
+        _, out, _ = run(["sshd", "-T"])
+        for line in out.splitlines():
+            m = re.match(r"port\s+(\d+)", line.strip())
+            if m:
+                ports.add(int(m.group(1)))
+    try:
+        for line in _sshd_config_lines("/etc/ssh/sshd_config"):
+            m = re.match(r"port\s+(\d+)", line, re.I)
+            if m:
+                ports.add(int(m.group(1)))
+    except OSError:
+        pass
+    return ports
 
 
 def backup_file(path):
@@ -383,24 +580,11 @@ def do_init(apply=False):
                     break
                 continue
             if cmd == "UFW_SSH":
-                ports = {x["port"] for x in listening_ports()
-                         if x["process"] in ("sshd", "ssh")}
-                conn = os.environ.get("SSH_CONNECTION", "").split()
-                if len(conn) == 4 and conn[3].isdigit():
-                    ports.add(int(conn[3]))
-                if which("sshd"):
-                    _, out, _ = run(["sshd", "-T"])
-                    for line in out.splitlines():
-                        m = re.match(r"port\s+(\d+)", line.strip())
-                        if m:
-                            ports.add(int(m.group(1)))
-                try:
-                    for line in Path("/etc/ssh/sshd_config").read_text(errors="ignore").splitlines():
-                        m = re.match(r"\s*Port\s+(\d+)", line)
-                        if m:
-                            ports.add(int(m.group(1)))
-                except OSError:
-                    pass
+                if not which("ufw"):
+                    results.append({"step": s["name"], "code": 1,
+                                    "output": "ufw 仍未安装，跳过启用防火墙；装好后手动 ufw allow <SSH端口>/tcp && ufw enable"})
+                    continue
+                ports = _ssh_listen_ports()
                 if not ports:
                     results.append({"step": s["name"], "code": 1,
                                     "output": "确认不了 SSH 端口，拒绝启用 ufw 防锁死；手动 ufw allow <端口>/tcp 后再 enable"})
@@ -413,17 +597,51 @@ def do_init(apply=False):
                 results.append({"step": s["name"], "code": code,
                                 "output": f"已放行 SSH 端口 {sorted(ports)} 并启用 ufw" if code == 0 else (out or err)[-300:]})
                 continue
+            if cmd == "FIREWALLD_SSH":
+                if not which("firewall-cmd"):
+                    results.append({"step": s["name"], "code": 1,
+                                    "output": "firewalld 仍未安装，跳过；装好后手动放行 SSH 再启用"})
+                    continue
+                ports = _ssh_listen_ports()
+                if not ports:
+                    results.append({"step": s["name"], "code": 1,
+                                    "output": "确认不了 SSH 端口，拒绝改 firewalld 防锁死；手动放行后再启用"})
+                    continue
+                if which("systemctl"):
+                    run(["systemctl", "enable", "--now", "firewalld"], timeout=60)
+                ok = True
+                err_text = ""
+                for port in sorted(ports):
+                    code, out, err = run(["firewall-cmd", "--permanent",
+                                          f"--add-port={port}/tcp"])
+                    ok = ok and code == 0
+                    err_text = out or err
+                code, out, err = run(["firewall-cmd", "--reload"]) if ok else (1, "", err_text or "allow 失败")
+                results.append({"step": s["name"], "code": code,
+                                "output": f"已放行 SSH 端口 {sorted(ports)} 并重载 firewalld" if code == 0 else (out or err)[-300:]})
+                continue
             if cmd.startswith("PermitRootLogin"):
                 bak = backup_file("/etc/ssh/sshd_config")
                 results.append({"step": s["name"], "code": 0,
                                 "output": f"已备份 {bak}；SSH 加固请手动改，防锁死"})
                 continue
-            code, out, err = run(["bash", "-c", cmd], timeout=1800)
+            try:
+                argv = shlex.split(cmd)
+            except ValueError as e:
+                results.append({"step": s["name"], "code": 1, "output": f"命令解析失败：{e}"})
+                break
+            if not argv:
+                results.append({"step": s["name"], "code": 1, "output": "空命令，已跳过"})
+                break
+            code, out, err = run(argv, timeout=1800)
             results.append({"step": s["name"], "code": code,
                             "output": (out or err)[-500:]})
             if code != 0:
                 break
-    return {"steps": steps, "applied": apply, "results": results}
+    failed = any(r.get("code") for r in results)
+    return {"steps": steps, "applied": bool(apply and results and not failed),
+            "results": results,
+            "error": None if (not apply or not failed) else "部分初始化步骤失败，看 results"}
 
 
 # ================= update：更新补丁 =================
@@ -513,6 +731,44 @@ def _apt_pending():
     return len(pkgs), security, pkgs[:50]
 
 
+_RPM_ARCHES = {
+    "x86_64", "aarch64", "i386", "i686", "noarch", "ppc64", "ppc64le",
+    "s390x", "armv7hl", "armv6hl", "src", "ia64",
+}
+
+
+def _parse_rpm_check_update(out):
+    """解析 dnf/yum check-update：三列 name.arch / version / repo。
+    长包名可能折到下一行；Obsoleting Packages 之后的不是待升级列表本身。"""
+    pkgs = []
+    carry = None
+    for raw in (out or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.lower().startswith("obsoleting"):
+            break
+        parts = line.split()
+        if carry and len(parts) == 2:
+            parts = [carry, parts[0], parts[1]]
+            carry = None
+        elif len(parts) == 1 and "." in parts[0] and not parts[0].endswith(":"):
+            carry = parts[0]
+            continue
+        else:
+            carry = None
+        if len(parts) < 3:
+            continue
+        name_arch, version = parts[0], parts[1]
+        if "." not in name_arch or not re.search(r"\d", version):
+            continue
+        arch = name_arch.rsplit(".", 1)[-1]
+        if arch not in _RPM_ARCHES:
+            continue
+        pkgs.append(name_arch)
+    return pkgs
+
+
 def _dnf_pending(pm):
     """dnf/yum 待更新与安全更新数。--cacheonly 保证只读（不刷新元数据），
     代价是结果可能不是最新，detail 里会说明。check-update 退出码 100=有更新。"""
@@ -520,12 +776,11 @@ def _dnf_pending(pm):
         code, out, _ = run([pm, "-q", "--cacheonly", "check-update"] + extra,
                            timeout=120)
         if code not in (0, 100):
+            # 部分旧 yum 不认 --cacheonly，退回 -C
+            code, out, _ = run([pm, "-q", "-C", "check-update"] + extra, timeout=120)
+        if code not in (0, 100):
             return None, []
-        pkgs = []
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) >= 3 and "." in parts[0] and parts[2].startswith("@"):
-                pkgs.append(parts[0])
+        pkgs = _parse_rpm_check_update(out)
         return len(pkgs), pkgs[:50]
     total, pkgs = count([])
     security, _ = count(["--security"])
@@ -1000,13 +1255,14 @@ def _write_resolv_conf(servers, old):
         lines.append("search " + " ".join(old["search"]))
     if old["options"]:
         lines.append("options " + " ".join(old["options"]))
-    tmp = p.with_name(".resolv.conf.tuxmend.tmp")
-    tmp.write_text("\n".join(lines) + "\n")
+    if p.is_symlink():
+        raise OSError("resolv.conf 是符号链接，拒绝直写")
+    mode = 0o644
     try:
-        shutil.copymode(p, tmp)
+        mode = p.stat().st_mode & 0o777
     except OSError:
         pass
-    os.replace(tmp, p)
+    _atomic_write(p, "\n".join(lines) + "\n", mode=mode)
 
 
 def _dns_works(test_domains=None):
@@ -1680,7 +1936,12 @@ def _doctor_from_update(update, m, checks):
     pending = next((update[k] for k in ("pending", "count", "updates", "pending_updates")
                     if isinstance(update.get(k), int)), None)
     security = update.get("security") or update.get("security_updates") or 0
+    reboot_info = update.get("reboot")
     reboot = bool(update.get("reboot_required"))
+    if isinstance(reboot_info, dict):
+        reboot = reboot or bool(reboot_info.get("required"))
+    elif reboot_info is True:
+        reboot = True
     detail = update.get("conclusion") or update.get("detail") or (
         f"{pending} 个待更新" + (f"，其中安全更新 {security} 个" if security else "")
         if pending is not None else "更新状态见详情")
@@ -2379,11 +2640,8 @@ def _fleet_save(hosts, path=None):
     p = _fleet_path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(p.parent, 0o700)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps({"hosts": hosts}, ensure_ascii=False, indent=2) + "\n",
-                   encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, p)
+    _atomic_write(p, json.dumps({"hosts": hosts}, ensure_ascii=False, indent=2) + "\n",
+                  mode=0o600)
     return p
 
 
@@ -2396,7 +2654,13 @@ def _fleet_validate(name, host, user, port):
         raise ValueError("主机名 name 不能为空、不能带空格，如 bj-02、hk-01")
     if not host or not re.fullmatch(r"[A-Za-z0-9._:\[\]-]+", host) or host.startswith("-"):
         raise ValueError(f"host 不合法：{host!r}，填 IP 或域名，如 1.2.3.4 / server.example.com")
-    if user and not re.fullmatch(r"[A-Za-z0-9._-]+", user):
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if ":" in bare:
+        try:
+            ipaddress.IPv6Address(bare)
+        except ValueError:
+            raise ValueError(f"host 不合法：{host!r}，IPv6 请写成 2001:db8::1 或 [2001:db8::1]")
+    if user and (user.startswith("-") or not re.fullmatch(r"[A-Za-z0-9._-]+", user)):
         raise ValueError(f"user 不合法：{user!r}，填登录用户名，如 root / ubuntu")
     try:
         port = int(port)
@@ -2405,6 +2669,24 @@ def _fleet_validate(name, host, user, port):
     if not 1 <= port <= 65535:
         raise ValueError(f"SSH 端口超出 1-65535：{port}")
     return name, host, user, port
+
+
+def _fleet_identity_file(identity_file):
+    """校验 SSH 私钥路径：拒绝选项形态、空字节与换行，避免被当成 ssh 参数。"""
+    if identity_file is None or identity_file == "":
+        return None
+    ident = str(identity_file).strip()
+    if (not ident or ident.startswith("-") or "\x00" in ident
+            or "\n" in ident or "\r" in ident):
+        raise ValueError(f"identity_file 不合法：{identity_file!r}，填本机私钥路径")
+    return str(Path(ident).expanduser())
+
+
+def _fleet_ssh_dest(user, host):
+    """拼 ssh 目标；IPv6 必须加方括号，否则会被当成 host:port。"""
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    host_part = f"[{bare}]" if ":" in bare else bare
+    return f"{user}@{host_part}" if user else host_part
 
 
 def fleet_list(path=None):
@@ -2422,8 +2704,9 @@ def fleet_add(name, host, user=None, port=22, identity_file=None, path=None):
     if any(h.get("name") == name for h in hosts):
         raise ValueError(f"主机名 {name} 已存在，先删掉旧的再加（防悄悄改指向）")
     entry = {"name": name, "host": host, "user": user, "port": port}
-    if identity_file:
-        entry["identity_file"] = str(Path(identity_file).expanduser())
+    ident = _fleet_identity_file(identity_file)
+    if ident:
+        entry["identity_file"] = ident
     hosts.append(entry)
     _fleet_save(hosts, path)
     return dict(entry)
@@ -2463,15 +2746,19 @@ def _fleet_check_one(entry, timeout):
     if any(k in entry for k in ("password", "passwd", "pass")):
         result["error"] = "配置里不许存密码，已拒绝连接；删掉 password 字段，改用 ssh 密钥登录"
         return result
-    dest = f"{user}@{host}" if user else host
+    dest = _fleet_ssh_dest(user, host)
     connect_timeout = max(1, min(10, int(timeout) - 2)) if timeout > 3 else max(1, int(timeout))
     cmd = ["ssh", "-o", "BatchMode=yes",                    # 不交互、不问密码
            "-o", "StrictHostKeyChecking=accept-new",        # 首次自动记指纹，之后指纹变了拒绝
            "-o", f"ConnectTimeout={connect_timeout}",
            "-p", str(port)]
-    if entry.get("identity_file"):
-        cmd += ["-i", str(Path(entry["identity_file"]).expanduser()),
-                "-o", "IdentitiesOnly=yes"]
+    try:
+        ident = _fleet_identity_file(entry.get("identity_file"))
+    except ValueError as e:
+        result["error"] = f"配置不合法：{e}"
+        return result
+    if ident:
+        cmd += ["-i", ident, "-o", "IdentitiesOnly=yes"]
     cmd += [dest, _FLEET_REMOTE_CMD]
     start = time.time()
     try:
@@ -2587,11 +2874,10 @@ def print_fleet(r):
 #   GET /api/monitor   监控快照 JSON
 #   GET /api/ports     监听端口 JSON {"ports": [...], "count": n}
 #   GET /api/audit     安全巡检 JSON
-# 鉴权：绑定 loopback（127.0.0.1/::1/localhost）且未给 token 时免鉴权；
-#   绑定非 loopback（含 0.0.0.0/::/空地址/主机名）必须有 token，
-#   未给则用 secrets 自动生成。给了 token 则 loopback 也要验。
+# 鉴权：始终需要 token。未给 --token 时用 secrets 自动生成（含默认 127.0.0.1）。
 #   token 传法：请求头 X-Tuxmend-Token 或查询串 ?token=...，
-#   比较用 secrets.compare_digest。访问日志已关闭，防 ?token= 进日志。
+#   比较用 secrets.compare_digest（按 UTF-8 字节，兼容非 ASCII）。
+#   访问日志已关闭，防 ?token= 进日志。
 # 本面板只读：不提供任何修复/执行接口，不改系统配置。
 # CLI 接线示例（主文件 main() 里）：
 #   p = sub.add_parser("web"); p.add_argument("--host", default="127.0.0.1")
@@ -2993,15 +3279,18 @@ class _TuxmendWebHandler(http.server.BaseHTTPRequestHandler):
     def _authorized(self, query):
         expected = getattr(self.server, "tuxmend_token", None)
         if not expected:
-            return True  # loopback 且未设 token
+            return False  # 没有 token 一律拒绝，避免误开放
         provided = self.headers.get("X-Tuxmend-Token")
         if provided is None:
             values = urllib.parse.parse_qs(query).get("token") or [None]
             provided = values[0]
-        if not provided:
+        if not provided or not isinstance(provided, str):
             return False
-        return secrets.compare_digest(provided.encode("utf-8"),
-                                      expected.encode("utf-8"))
+        try:
+            return secrets.compare_digest(provided.encode("utf-8"),
+                                          expected.encode("utf-8"))
+        except (TypeError, ValueError):
+            return False
 
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
@@ -3066,10 +3355,10 @@ def make_web_server(host, port, token=None):
 
     host: 绑定地址，如 "127.0.0.1"（本机）/ "0.0.0.0"（局域网/公网）。
     port: 0-65535，0 表示系统随机分配（实际端口看 server.server_address[1]）。
-    token: None 时 loopback 免鉴权、非 loopback 自动生成；
-           给了非空字符串则任何绑定都要验这个 token。
+    token: None 或空字符串时自动生成；给了非空字符串则验这个 token。
+           默认绑定 127.0.0.1 也要 token，防止同机其他用户/进程随手打开面板。
     返回 server，附加属性：
-      server.tuxmend_token            实际生效 token（免鉴权时为 None）
+      server.tuxmend_token            实际生效 token
       server.tuxmend_token_generated  是否为自动生成
     绑定失败抛 OSError（中文友好信息）；参数非法抛 ValueError。
     """
@@ -3080,7 +3369,7 @@ def make_web_server(host, port, token=None):
     host = "" if host is None else str(host)
     token = token or None  # 空字符串按未给处理，绝不因此裸奔
     generated = False
-    if token is None and not _web_is_loopback(host):
+    if token is None:
         token = secrets.token_urlsafe(32)
         generated = True
     try:
@@ -3101,7 +3390,7 @@ def make_web_server(host, port, token=None):
 def do_web(host, port, token=None):
     """启动只读面板并阻塞运行，Ctrl-C 停止。返回退出码 0/1。
 
-    非 loopback 未给 token 时自动生成，并把带 ?token= 的完整地址打印出来
+    未给 token 时自动生成，并把带 ?token= 的完整地址打印出来
     （只打这一次，关掉终端就看不到，记得保存；别把带 token 的链接外发）。
     用户自备 token 时不回显 token 本身。绑定失败打印友好报错并返回 1。
     """
@@ -3115,13 +3404,13 @@ def do_web(host, port, token=None):
     url_host = f"[{display_host}]" if ":" in display_host else display_host
     url = f"http://{url_host}:{actual_port}/"
     if server.tuxmend_token_generated:
-        print(f"已绑定非本机地址，自动生成 token。打开："
+        print(f"已自动生成 token。打开："
               f"{url}?token={urllib.parse.quote(server.tuxmend_token)}")
         print("（token 只显示这一次；带 token 的链接等同密码，不要外发）")
     elif server.tuxmend_token:
         print(f"面板地址：{url}（需 token：请求头 X-Tuxmend-Token 或 ?token=<你的 token>）")
     else:
-        print(f"面板地址：{url}（仅本机可访问，免 token）")
+        print(f"面板地址：{url}")
     print("只读面板，不执行修复。Ctrl-C 停止。")
     try:
         server.serve_forever()
@@ -3183,10 +3472,8 @@ def _state_save(state, state_dir=None):
         os.chmod(d, 0o700)
     except OSError:
         pass
-    tmp = d / ".state.json.tmp"
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2))
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, d / "state.json")
+    _atomic_write(d / "state.json", json.dumps(state, ensure_ascii=False, indent=2),
+                  mode=0o600)
 
 
 def optimize_report():
@@ -3289,6 +3576,9 @@ def do_optimize(apply=False, sysctl_file=None, state_dir=None):
                 sysctl_todo["net.core.default_qdisc"] = "fq"
     if sysctl_todo:
         _target = Path(sysctl_file or SYSCTL_FILE)
+        if _target.is_symlink():
+            result["error"] = f"{_target} 是符号链接，拒绝覆盖；未做任何改动"
+            return result
         if _target.exists() and MANAGED_MARKER not in _target.read_text(errors="ignore"):
             result["error"] = (f"{_target} 已存在且不是 tuxmend 管理的，拒绝覆盖；"
                                "未做任何改动，请先人工确认该文件")
@@ -3328,9 +3618,7 @@ def do_optimize(apply=False, sysctl_file=None, state_dir=None):
         lines += [f"{k} = {v}" for k, v in sorted(merged.items())]
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_name(target.name + ".tmp")
-            tmp.write_text("\n".join(lines) + "\n")
-            os.replace(tmp, target)
+            _atomic_write(target, "\n".join(lines) + "\n", mode=0o644)
         except OSError as e:
             result["error"] = f"写 {target} 失败：{e}"
             return result
@@ -3479,7 +3767,7 @@ def service_status(unit_dir=None):
     for name in UNIT_NAMES:
         p = unit_dir / name
         managed = False
-        if p.exists():
+        if p.exists() and not p.is_symlink():
             try:
                 managed = MANAGED_MARKER in p.read_text(errors="ignore")
             except OSError:
@@ -3521,6 +3809,9 @@ def do_service(action="status", apply=False, unit_dir=None, command=None):
             return result
         for name, text in contents.items():
             p = unit_dir / name
+            if p.is_symlink():
+                result["error"] = f"{p} 是符号链接，拒绝覆盖；请先人工确认"
+                return result
             if p.exists() and MANAGED_MARKER not in p.read_text(errors="ignore"):
                 result["error"] = f"{p} 已存在且不是 tuxmend 管理的，拒绝覆盖；请先人工确认"
                 return result
@@ -3528,10 +3819,7 @@ def do_service(action="status", apply=False, unit_dir=None, command=None):
         try:
             for name, text in contents.items():
                 p = unit_dir / name
-                tmp = p.with_name(p.name + ".tmp")
-                tmp.write_text(text)
-                os.chmod(tmp, 0o644)
-                os.replace(tmp, p)
+                _atomic_write(p, text, mode=0o644)
                 written.append(p)
         except OSError as e:
             result["error"] = f"写单元文件失败：{e}"
@@ -3870,7 +4158,10 @@ def print_monitor(m):
         print(f"磁盘 {d['mount']}  已用 {d['used_percent']}%  剩余 {human(d['free'])}")
     ports = ", ".join(f"{p['port']}/{p['proto']}" + (f"({p['process']})" if p["process"] else "")
                       for p in m["listening"])
-    print(f"监听端口 {ports or '无'}")
+    if not which("ss"):
+        print("监听端口 查不到（缺少 ss，安装 iproute2 后重试）")
+    else:
+        print(f"监听端口 {ports or '无'}")
     print(f"失败服务 {', '.join(m['failed_services']) or '无'}")
     print(f"SSH 24h 登录失败 {m['ssh_failed_logins_24h'] if m['ssh_failed_logins_24h'] is not None else '未知'}")
     if m["pending_updates"] is not None:
@@ -3921,7 +4212,8 @@ def main(argv=None):
             p.add_argument("--i-own-it", action="store_true", help="确认扫描目标是自己机器")
         if name == "sg":
             p.add_argument("--provider", default="generic", help="aliyun/tencent/huawei/aws/oracle")
-            p.add_argument("--port", type=int, required=True)
+            p.add_argument("--port", type=int, default=None,
+                           help="要放行的端口；不填则只打印通用安全组原则")
             p.add_argument("--proto", default="tcp")
             p.add_argument("--source", default=None, help="来源IP/CIDR，SSH建议填自己公网IP")
         if name == "fleet":
@@ -3965,16 +4257,23 @@ def main(argv=None):
                 print(f"{p['label']} {p['path']}  {human(p['size'])}")
             print(f"预计可回收约 {human(r['reclaimable_estimate'])}")
             print("将执行：" + "；".join(r["actions"]))
-            if not r["applied"]:
+            print(r["note"])
+            if r.get("error"):
+                print(r["error"])
+            elif not r["applied"]:
                 print("dry-run，未执行。确认后加 --apply（清理系统缓存需 sudo）")
             for res in r["results"]:
                 print(f"$ {res['cmd']}  exit={res['code']}")
+        if args.apply and (r.get("error") or not r.get("applied")):
+            return 1
     elif args.cmd == "update":
         r = do_update(apply=args.apply)
         if args.json:
             print(json.dumps(r, ensure_ascii=False, indent=2))
         else:
             print_update(r)
+        if args.apply and (r.get("refused") or not r.get("applied")):
+            return 1
     elif args.cmd == "dns":
         servers = ([s.strip() for s in args.servers.split(",") if s.strip()]
                    if getattr(args, "servers", None) else None)
@@ -3983,6 +4282,8 @@ def main(argv=None):
             print(json.dumps(r, ensure_ascii=False, indent=2))
         else:
             print_dns(r)
+        if args.apply and (r.get("refused") or not r.get("applied")):
+            return 1
     elif args.cmd == "disk":
         r = disk_report()
         if args.json:
@@ -4007,6 +4308,23 @@ def main(argv=None):
         print(json.dumps(r, ensure_ascii=False, indent=2) if args.json else "", end="")
         if not args.json: print_ports(r)
     elif args.cmd == "sg":
+        if args.port is None:
+            overview = {
+                "note": "未指定 --port，只给通用原则。开具体端口：tuxmend sg --provider tencent --port 22",
+                "principles": [
+                    "SSH/数据库/Redis 等管理口不要对 0.0.0.0/0 全网放行",
+                    "一次只开一个端口，来源尽量写成自己的公网 IP/32",
+                    "安全组和系统防火墙是两道门，都要放行才通",
+                    "tuxmend 不登录云控制台、不代改规则",
+                ],
+            }
+            if args.json:
+                print(json.dumps(overview, ensure_ascii=False, indent=2))
+            else:
+                print(overview["note"])
+                for line in overview["principles"]:
+                    print(f"- {line}")
+            return 0
         try: r = sg_guide(args.provider, args.port, args.proto, args.source)
         except ValueError as e: print(e); return 2
         if args.json: print(json.dumps(r, ensure_ascii=False, indent=2))
@@ -4065,6 +4383,8 @@ def main(argv=None):
                 print("dry-run，未执行。确认后：sudo tuxmend init --apply")
             for res in r.get("results", []):
                 print(f"[{res['step']}] exit={res['code']} {res['output']}")
+        if args.apply and (r.get("error") or not r.get("applied")):
+            return 1
     return 0
 
 

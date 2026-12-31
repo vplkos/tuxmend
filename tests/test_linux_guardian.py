@@ -132,3 +132,264 @@ def test_uninstall_tmp(tmp_path, monkeypatch):
     # 非 tuxmend 管理的单元拒绝删，且整体报未完全成功
     assert (unit_dir / "tuxmend-doctor.service").exists()
     assert r["applied"] is False
+
+
+def test_run_rejects_shell_string():
+    code, _out, err = lg.run("echo hi")
+    assert code == 1
+    assert "参数列表" in err
+
+
+def test_clean_plan_skips_user_cache_and_apply_needs_root(monkeypatch):
+    plan = lg.clean_plan()
+    assert all(not p["path"].endswith("/.cache") and "/.cache" not in p["path"] for p in plan)
+    r = lg.do_clean(apply=False)
+    assert r["applied"] is False and r["results"] == []
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 1000)
+    denied = lg.do_clean(apply=True)
+    assert denied["applied"] is False
+    assert "root" in (denied.get("error") or "")
+    assert denied["results"] == []
+
+
+def test_init_plan_includes_firewall_before_pkg_installed(monkeypatch):
+    monkeypatch.setattr(lg, "pkg_manager", lambda: "apt-get")
+    monkeypatch.setattr(lg, "which", lambda name: False)
+    cmds = [s["cmd"] for s in lg.init_plan()]
+    assert "UFW_SSH" in cmds
+    monkeypatch.setattr(lg, "pkg_manager", lambda: "dnf")
+    cmds = [s["cmd"] for s in lg.init_plan()]
+    assert "FIREWALLD_SSH" in cmds
+
+
+def test_parse_rpm_check_update():
+    sample = """
+Last metadata expiration check: 0:12:34 ago on Wed.
+kernel.x86_64                    5.14.0-xxx.el9              baseos
+openssl.x86_64                   1:3.0.7-24.el9              appstream
+very-long-package-name-that-wraps.noarch
+                                 1.2-3                       updates
+Obsoleting Packages
+oldpkg.x86_64                    1.0-1                       updates
+"""
+    pkgs = lg._parse_rpm_check_update(sample)
+    assert pkgs == [
+        "kernel.x86_64",
+        "openssl.x86_64",
+        "very-long-package-name-that-wraps.noarch",
+    ]
+    # 旧解析要求第三列以 @ 开头，会把真实 dnf 输出全部丢掉
+    assert lg._parse_rpm_check_update("foo.x86_64  1.0-1  updates") == ["foo.x86_64"]
+
+
+def test_sshd_include_and_first_value_wins(tmp_path, monkeypatch):
+    dropin = tmp_path / "sshd_config.d"
+    dropin.mkdir()
+    (tmp_path / "sshd_config").write_text(
+        "Include sshd_config.d/*.conf\nPermitRootLogin yes\n", encoding="utf-8")
+    (dropin / "50-cloud.conf").write_text(
+        "PasswordAuthentication no\nPermitRootLogin no\n", encoding="utf-8")
+    monkeypatch.setattr(lg, "which", lambda name: False)
+    findings = {f["item"]: f for f in lg.check_sshd(str(tmp_path / "sshd_config"))}
+    # Include 先出现，drop-in 的 PermitRootLogin no 生效；主文件后面的 yes 不覆盖
+    assert findings["SSH root 登录"]["status"] == "ok"
+    assert "no" in findings["SSH root 登录"]["detail"]
+    assert findings["SSH 密码登录"]["status"] == "ok"
+
+
+def test_sshd_include_rejects_path_escape(tmp_path, monkeypatch):
+    outside = tmp_path / "outside.conf"
+    outside.write_text("PasswordAuthentication no\n", encoding="utf-8")
+    sshd = tmp_path / "ssh"
+    sshd.mkdir()
+    (sshd / "sshd_config").write_text(f"Include {outside}\n", encoding="utf-8")
+    monkeypatch.setattr(lg, "which", lambda name: False)
+    findings = {f["item"]: f for f in lg.check_sshd(str(sshd / "sshd_config"))}
+    assert findings["SSH 密码登录"]["status"] == "info"
+
+
+def test_doctor_sees_update_check_reboot_flag():
+    r = lg.doctor(
+        update={"pending_updates": 0, "security_updates": 0,
+                "reboot": {"required": True, "detail": "系统已标记需要重启"}},
+        dns={"ok": True, "effective_nameservers": ["223.5.5.5"]},
+        disk={"level": "green", "conclusion": "ok", "findings": [], "suggestions": []},
+        monitor_data={"memory": {}, "load": {}, "disks": [], "pending_updates": 0},
+        audit_data={"items": []},
+    )
+    update_check = next(c for c in r["checks"] if c["name"] == "系统更新")
+    assert update_check["level"] == "yellow"
+    assert "重启" in update_check["detail"]
+
+
+def test_dns_dry_run_does_not_touch_resolv(tmp_path, monkeypatch):
+    resolv = Path("/etc/resolv.conf")
+    before = resolv.read_text(errors="ignore") if resolv.exists() else None
+    r = lg.do_dns(apply=False)
+    assert r["applied"] is False
+    after = resolv.read_text(errors="ignore") if resolv.exists() else None
+    assert after == before
+
+
+def test_fleet_rejects_injection_and_formats_ipv6(tmp_path):
+    cfg = str(tmp_path / "fleet.json")
+    try:
+        lg.fleet_add("bad", "-oProxyCommand=x", path=cfg)
+        assert False
+    except ValueError:
+        pass
+    try:
+        lg.fleet_add("bad2", "127.0.0.1", identity_file="-oProxyCommand=x", path=cfg)
+        assert False
+    except ValueError:
+        pass
+    entry = lg.fleet_add("v6", "2001:db8::1", user="root", path=cfg)
+    assert entry["host"] == "2001:db8::1"
+    assert lg._fleet_ssh_dest("root", "2001:db8::1") == "root@[2001:db8::1]"
+    assert lg._fleet_ssh_dest("root", "[2001:db8::1]") == "root@[2001:db8::1]"
+
+
+def test_web_loopback_requires_token_and_rejects_bad_token():
+    import threading
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    s = lg.make_web_server("127.0.0.1", 0)
+    assert s.tuxmend_token and s.tuxmend_token_generated
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{s.server_address[1]}"
+    try:
+        try:
+            urllib.request.urlopen(base + "/api/ports")
+            assert False
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+        req = urllib.request.Request(
+            base + "/api/ports", headers={"X-Tuxmend-Token": s.tuxmend_token})
+        assert urllib.request.urlopen(req).status == 200
+        try:
+            urllib.request.urlopen(base + "/api/ports?token=" + urllib.parse.quote("密码不是这个"))
+            assert False
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+    finally:
+        s.shutdown()
+
+
+def test_web_non_ascii_token_and_readonly_methods():
+    import threading
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    token = "面板口令"
+    s = lg.make_web_server("127.0.0.1", 0, token=token)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{s.server_address[1]}"
+    q = urllib.parse.quote(token)
+    try:
+        assert urllib.request.urlopen(base + "/api/audit?token=" + q).status == 200
+        post = urllib.request.Request(
+            base + "/api/audit?token=" + q, data=b"{}", method="POST")
+        try:
+            urllib.request.urlopen(post)
+            assert False
+        except urllib.error.HTTPError as e:
+            assert e.code == 405
+    finally:
+        s.shutdown()
+
+
+def test_web_html_escapes_untrusted_fields():
+    html = lg._web_render_home(
+        {"level": "green", "score": 100, "grade": "A",
+         "conclusion": "<script>alert(1)</script>",
+         "counts": {"green": 1, "yellow": 0, "red": 0},
+         "checks": [{"level": "green", "name": "<img src=x>",
+                     "detail": "<b>x</b>", "fix_cmd": "<svg/onload=alert(1)>"}],
+         "time": "now"},
+        {"host": "<host>", "os": "os", "kernel": "k", "load": {},
+         "memory": {"used_percent": 1, "available": 1, "total": 2},
+         "disks": [{"mount": "<mnt>", "used_percent": 1, "free": 1, "total": 2}]},
+        [{"port": 22, "proto": "tcp", "process": "<script>alert(1)</script>"}],
+    )
+    assert "<script>alert(1)</script>" not in html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+    assert "<img src=x>" not in html
+    assert "&lt;mnt&gt;" in html
+
+
+def test_optimize_and_service_refuse_symlink(tmp_path, monkeypatch):
+    target = tmp_path / "99-tuxmend.conf"
+    real = tmp_path / "real.conf"
+    real.write_text("keep-me\n", encoding="utf-8")
+    target.symlink_to(real)
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    r = lg.do_optimize(apply=True, sysctl_file=str(target), state_dir=str(tmp_path / "state"))
+    if r["report"]["suggestions"]:
+        assert r["applied"] is False
+        assert "符号链接" in (r.get("error") or "")
+        assert real.read_text(encoding="utf-8") == "keep-me\n"
+
+    unit_dir = tmp_path / "units"
+    unit_dir.mkdir()
+    victim = tmp_path / "victim.service"
+    victim.write_text("do-not-touch\n", encoding="utf-8")
+    (unit_dir / "tuxmend-web.service").symlink_to(victim)
+    monkeypatch.setattr(lg, "_systemd_running", lambda: True)
+    installed = lg.do_service("install", apply=True, unit_dir=str(unit_dir),
+                              command=["/usr/local/bin/tuxmend"])
+    assert installed["applied"] is False
+    assert "符号链接" in (installed.get("error") or "")
+    assert victim.read_text(encoding="utf-8") == "do-not-touch\n"
+
+
+def test_uninstall_refuses_unmarked_binary(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".config" / "tuxmend").mkdir(parents=True)
+    unit_dir = tmp_path / "units"
+    unit_dir.mkdir()
+    binary = tmp_path / "tuxmend"
+    binary.write_text("#!/bin/sh\necho not tuxmend\n", encoding="utf-8")
+    sysctl_file = tmp_path / "99-tuxmend.conf"
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    log_file = tmp_path / "tuxmend.log"
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(lg, "_systemd_running", lambda: False)
+    r = lg.do_uninstall(
+        apply=True, home=str(home), binary=str(binary), unit_dir=str(unit_dir),
+        sysctl_file=str(sysctl_file), state_dir=str(state_dir), log_file=str(log_file))
+    assert binary.exists()
+    assert r["applied"] is False
+    assert any("不是 tuxmend 管理" in (x.get("output") or "") for x in r["results"])
+
+
+def test_atomic_write_refuses_symlink(tmp_path):
+    real = tmp_path / "real.txt"
+    real.write_text("original\n", encoding="utf-8")
+    link = tmp_path / "link.txt"
+    link.symlink_to(real)
+    try:
+        lg._atomic_write(link, "hacked\n")
+        assert False
+    except OSError:
+        pass
+    assert real.read_text(encoding="utf-8") == "original\n"
+
+
+def test_sg_without_port_and_main_flags(capsys):
+    assert lg.main(["sg"]) == 0
+    out = capsys.readouterr().out
+    assert "未指定 --port" in out
+    assert lg.main(["ports", "--scan", "127.0.0.1"]) == 2
+    assert lg.main(["dns", "--servers", "100.100.2.136"]) == 0
+
+
+def test_parse_port_spec_rejects_oversize():
+    try:
+        lg.parse_port_spec("1-3000")
+        assert False
+    except ValueError as e:
+        assert "2048" in str(e)
