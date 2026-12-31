@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tuxmend（Linux 安全管家）：初始化 / 清理 / 监控 / 更新 / DNS / 磁盘 / 体检 / 网页面板 / 多机 / 端口 / 安全组 / 优化 / systemd 服务 / 完整卸载。
+"""tuxmend（Linux 安全管家）：初始化 / 清理 / 监控 / 更新 / DNS / 磁盘 / 体检 / 登录检测 / 开机自启 / 告警推送 / 网页面板 / 多机 / 端口 / 安全组 / 优化 / systemd 服务 / 完整卸载。
 
 声明：不是杀毒软件，不保证绝对安全；默认 dry-run，改前备份；
 端口扫描仅限自有机器；云安全组责任在用户；数据只在本机。
@@ -10,11 +10,14 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import ipaddress
 import json
 import os
 import platform
 import re
+import secrets
+import shlex
 import shutil
 import socket
 import struct
@@ -22,17 +25,54 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 
 def run(cmd, timeout=15):
+    """只接受 argv 列表，禁止把字符串交给 shell，避免拼接注入。"""
+    if not isinstance(cmd, (list, tuple)) or not cmd:
+        return 1, "", "内部错误：命令必须是非空参数列表"
+    if not all(isinstance(x, str) for x in cmd):
+        return 1, "", "内部错误：命令参数必须是字符串"
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(list(cmd), capture_output=True, text=True, timeout=timeout)
         return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
     except Exception as e:  # noqa: BLE001
         return 1, "", str(e)
+
+
+def _atomic_write(path, text, mode=0o644):
+    """同目录临时文件 + O_EXCL/O_NOFOLLOW 写入后 replace，避免跟随符号链接。"""
+    p = Path(path)
+    if p.is_symlink():
+        raise OSError(f"{p} 是符号链接，拒绝写入")
+    tmp = p.with_name(p.name + ".tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if tmp.exists() or tmp.is_symlink():
+        if tmp.is_symlink() or not tmp.is_file():
+            raise OSError(f"临时文件 {tmp} 不是普通文件，拒绝写入")
+        tmp.unlink()
+    fd = os.open(str(tmp), flags, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    os.chmod(tmp, mode)
+    os.replace(tmp, p)
 
 
 def which(name):
@@ -145,21 +185,28 @@ def listening_ports():
     if which("ss"):
         _, out, _ = run(["ss", "-tulnp"])
         for line in out.splitlines()[1:]:
-            m = re.search(r":(\d+)\s", line)
-            if m:
-                proto = line.split()[0]
-                proc = ""
-                pm = re.search(r'users:\(\("([^"]+)"', line)
-                if pm:
-                    proc = pm.group(1)
-                ports.append({"proto": proto, "port": int(m.group(1)), "process": proc})
+            parts = line.split()
+            if len(parts) < 5 or parts[0] not in ("tcp", "udp"):
+                continue
+            local = parts[4]
+            if ":" not in local:
+                continue
+            _addr, _, port_s = local.rpartition(":")
+            if not port_s.isdigit():
+                continue
+            proto = parts[0]
+            proc = ""
+            pm = re.search(r'users:\(\("([^"]+)"', line)
+            if pm:
+                proc = pm.group(1)
+            ports.append({"proto": proto, "port": int(port_s), "process": proc})
     # 去重
     uniq = {(p["proto"], p["port"], p["process"]): p for p in ports}
     return sorted(uniq.values(), key=lambda x: (x["port"], x["proto"]))
 
 
 def failed_services():
-    if not which("systemctl"):
+    if not which("systemctl") or not Path("/run/systemd/system").is_dir():
         return []
     _, out, _ = run(["systemctl", "--failed", "--no-legend", "--plain"])
     return [line.split()[0] for line in out.splitlines() if line.strip()]
@@ -186,9 +233,15 @@ def failed_logins(limit=200):
 
 def pending_updates():
     pm = pkg_manager()
-    if pm == "apt-get" and which("apt"):
-        _, out, _ = run(["apt", "list", "--upgradable"], timeout=30)
-        return max(0, len([l for l in out.splitlines() if "/" in l]))
+    if pm == "apt-get":
+        pending, _security, _pkgs = _apt_pending()
+        return pending
+    if pm in ("dnf", "yum"):
+        pending, _security, _pkgs = _dnf_pending(pm)
+        return pending
+    if pm == "pacman":
+        pending, _pkgs = _pacman_pending()
+        return pending
     return None
 
 
@@ -203,35 +256,112 @@ def monitor():
         "disks": disk_info(),
         "listening": listening_ports(),
         "failed_services": failed_services(),
+        "systemd": bool(which("systemctl") and Path("/run/systemd/system").is_dir()),
+        "failed_services_note": (None if (which("systemctl") and Path("/run/systemd/system").is_dir())
+                                 else "未运行 systemd，跳过失败服务检查"),
         "ssh_failed_logins_24h": failed_logins(),
         "pending_updates": pending_updates(),
     }
 
 
 # ---------- 安全巡检 ----------
-def check_sshd():
-    findings = []
-    cfg = Path("/etc/ssh/sshd_config")
-    if not cfg.exists():
-        return [{"item": "SSH 服务", "status": "info", "detail": "未发现 sshd_config"}]
+def _sshd_include_files(pattern, base_dir):
+    """展开 sshd Include；只接受落在 ssh 配置目录内的普通文件，防路径逃逸。"""
+    raw = str(pattern or "").strip().strip('"')
+    if not raw or "\x00" in raw:
+        return []
+    if not os.path.isabs(raw):
+        raw = str(Path(base_dir) / raw)
+    allowed = Path(base_dir).resolve()
+    out = []
+    for match in sorted(glob.glob(raw)):
+        p = Path(match)
+        try:
+            resolved = p.resolve()
+            resolved.relative_to(allowed)
+        except (OSError, ValueError):
+            continue
+        if resolved.is_file() and not p.is_symlink():
+            out.append(resolved)
+    return out
+
+
+def _sshd_config_lines(config_path, seen=None):
+    """按 sshd 读取顺序产出全局指令行（Include 就地展开，Match 之后忽略）。"""
+    path = Path(config_path)
+    seen = seen if seen is not None else set()
     try:
-        text = cfg.read_text(errors="ignore")
+        key = str(path.resolve())
     except OSError:
-        return [{"item": "SSH 配置", "status": "warn", "detail": "无权限读取 sshd_config（试试 sudo）"}]
+        key = str(path)
+    if key in seen:
+        return
+    seen.add(key)
+    try:
+        text = path.read_text(errors="ignore")
+    except OSError:
+        return
+    base = str(path.parent)
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        keyword = parts[0].lower()
+        if keyword == "match":
+            return
+        if keyword == "include" and len(parts) == 2:
+            for child in _sshd_include_files(parts[1], base):
+                yield from _sshd_config_lines(child, seen)
+            continue
+        yield line
+
+
+def _sshd_effective_settings(config_path="/etc/ssh/sshd_config"):
+    """优先 sshd -T（生效配置）；失败则解析 sshd_config 及 Include。先出现的值生效。"""
+    if which("sshd"):
+        code, out, _ = run(["sshd", "-T"], timeout=10)
+        if code == 0 and out:
+            active = {}
+            for line in out.splitlines():
+                parts = line.split(None, 1)
+                if len(parts) == 2:
+                    active[parts[0].lower()] = parts[1].strip()
+            if active:
+                return active, None
+    cfg = Path(config_path)
+    if not cfg.exists():
+        return None, "missing"
+    try:
+        cfg.read_text(errors="ignore")
+    except OSError:
+        return None, "denied"
     active = {}
-    for line in text.splitlines():
-        line = line.strip()
-        if line and not line.startswith("#"):
-            parts = line.split(None, 1)
-            if len(parts) == 2:
-                active[parts[0].lower()] = parts[1].strip()
-    if active.get("permitrootlogin", "").lower() in ("yes", ""):
+    for line in _sshd_config_lines(cfg):
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            key = parts[0].lower()
+            if key not in active:  # sshd 先取得的值生效
+                active[key] = parts[1].strip()
+    return active, None
+
+
+def check_sshd(config_path="/etc/ssh/sshd_config"):
+    findings = []
+    active, err = _sshd_effective_settings(config_path)
+    if err == "missing":
+        return [{"item": "SSH 服务", "status": "info", "detail": "未发现 sshd_config"}]
+    if err == "denied" or active is None:
+        return [{"item": "SSH 配置", "status": "warn", "detail": "无权限读取 sshd_config（试试 sudo）"}]
+    root = active.get("permitrootlogin", "").lower()
+    if root in ("yes", ""):
         findings.append({"item": "SSH root 登录", "status": "warn",
                          "detail": "PermitRootLogin 未禁用，建议 prohibit-password 或 no"})
     else:
         findings.append({"item": "SSH root 登录", "status": "ok",
                          "detail": f"PermitRootLogin={active['permitrootlogin']}"})
-    if active.get("passwordauthentication", "").lower() == "yes":
+    pwd = active.get("passwordauthentication", "").lower()
+    if pwd == "yes":
         findings.append({"item": "SSH 密码登录", "status": "warn",
                          "detail": "建议改密钥登录后关闭 PasswordAuthentication"})
     elif "passwordauthentication" in active:
@@ -243,23 +373,60 @@ def check_sshd():
     return findings
 
 
+def _firewall_audit_item():
+    """防火墙巡检：读不到状态时标 info，避免把 unknown 当成已开启。"""
+    if which("ufw"):
+        code, out, err = run(["ufw", "status"])
+        text = (out or err or "").strip()
+        low = text.lower()
+        if "status: active" in low:
+            return {"item": "防火墙", "status": "ok", "detail": "ufw: active"}
+        if "status: inactive" in low:
+            return {"item": "防火墙", "status": "warn", "detail": "ufw: inactive"}
+        if code != 0 or "root" in low or "permission" in low or "need to be root" in low:
+            return {"item": "防火墙", "status": "info",
+                    "detail": "ufw 已安装，但当前权限读不到状态（试试 sudo ufw status）"}
+        return {"item": "防火墙", "status": "warn",
+                "detail": "ufw: " + (text.splitlines()[0] if text else "unknown")}
+    if which("firewall-cmd"):
+        code, out, err = run(["firewall-cmd", "--state"])
+        state = (out or err or "").strip()
+        low = state.lower()
+        if low == "running":
+            return {"item": "防火墙", "status": "ok", "detail": "firewalld: running"}
+        if "not running" in low or low in ("not running", "notrunning"):
+            return {"item": "防火墙", "status": "warn", "detail": "firewalld: not running"}
+        return {"item": "防火墙", "status": "info",
+                "detail": "firewalld 已安装，但读不到状态："
+                          + (state or f"exit={code}") + "（试试 sudo firewall-cmd --state）"}
+    if which("nft"):
+        code, out, err = run(["nft", "list", "ruleset"], timeout=10)
+        text = (out or "").strip()
+        if code == 0:
+            if text:
+                return {"item": "防火墙", "status": "ok", "detail": "nftables 有规则"}
+            return {"item": "防火墙", "status": "warn", "detail": "nftables 规则为空"}
+        return {"item": "防火墙", "status": "info",
+                "detail": "nftables 已安装，但读不到规则（试试 sudo nft list ruleset）"}
+    if which("iptables"):
+        code, out, err = run(["iptables", "-S"], timeout=10)
+        if code == 0:
+            rules = [ln for ln in (out or "").splitlines() if ln.startswith("-A ")]
+            if rules:
+                return {"item": "防火墙", "status": "ok",
+                        "detail": f"iptables 有 {len(rules)} 条规则"}
+            return {"item": "防火墙", "status": "warn",
+                    "detail": "iptables 无自定义规则（仅默认策略）"}
+        return {"item": "防火墙", "status": "info",
+                "detail": "iptables 已安装，但读不到规则（试试 sudo iptables -S）"}
+    return {"item": "防火墙", "status": "warn",
+            "detail": "未发现 ufw/firewalld/nft/iptables"}
+
+
 def audit():
     items = []
     items += check_sshd()
-    # 防火墙
-    fw = None
-    if which("ufw"):
-        _, out, _ = run(["ufw", "status"])
-        fw = "ufw: " + ("active" if "Status: active" in out else "inactive/unknown")
-    elif which("firewall-cmd"):
-        _, out, _ = run(["firewall-cmd", "--state"])
-        fw = "firewalld: " + (out or "unknown")
-    elif which("nft"):
-        fw = "nftables 已安装（未深查规则）"
-    elif which("iptables"):
-        fw = "iptables 已安装（未深查规则）"
-    items.append({"item": "防火墙", "status": "ok" if fw and "inactive" not in fw else "warn",
-                  "detail": fw or "未发现 ufw/firewalld/nft/iptables"})
+    items.append(_firewall_audit_item())
     # fail2ban
     items.append({"item": "fail2ban", "status": "ok" if which("fail2ban-client") else "warn",
                   "detail": "已安装" if which("fail2ban-client") else "未安装，公网 SSH 建议装"})
@@ -273,9 +440,31 @@ def audit():
             items.append({"item": f"磁盘 {d['mount']}", "status": "warn",
                           "detail": f"已用 {d['used_percent']}%，剩余 {human(d['free'])}"})
     # 失败服务
-    fs = failed_services()
-    items.append({"item": "systemd 失败服务", "status": "warn" if fs else "ok",
-                  "detail": ", ".join(fs) if fs else "无"})
+    if not which("systemctl") or not Path("/run/systemd/system").is_dir():
+        items.append({"item": "systemd 失败服务", "status": "info",
+                      "detail": "未运行 systemd，跳过失败服务检查"})
+    else:
+        fs = failed_services()
+        items.append({"item": "systemd 失败服务", "status": "warn" if fs else "ok",
+                      "detail": ", ".join(fs) if fs else "无"})
+    logins = logins_report()
+    if logins.get("bruteforce"):
+        top = "，".join(f"{x['ip']}×{x['count']}" for x in logins["bruteforce"][:3])
+        items.append({"item": "SSH 暴破", "status": "warn",
+                      "detail": f"高频失败来源：{top}"})
+    elif logins.get("failed_total"):
+        items.append({"item": "SSH 暴破", "status": "info",
+                      "detail": f"近期失败 {logins['failed_total']} 次，未达暴破阈值"})
+    else:
+        items.append({"item": "SSH 暴破", "status": "ok" if logins.get("sources") else "info",
+                      "detail": "未发现高频失败来源" if logins.get("sources") else
+                                (logins.get("note") or "读不到登录日志")})
+    if logins.get("new_ips"):
+        items.append({"item": "登录来源", "status": "warn",
+                      "detail": "新出现的成功登录 IP：" + ", ".join(logins["new_ips"][:8])})
+    elif logins.get("success_ips"):
+        items.append({"item": "登录来源", "status": "ok",
+                      "detail": "近期成功登录 IP：" + ", ".join(logins["success_ips"][:8])})
     # 待更新
     pu = pending_updates()
     if pu is not None:
@@ -296,8 +485,7 @@ def clean_plan():
     targets = [
         ("/var/cache/apt/archives", "apt 安装包缓存"),
         ("/var/cache/dnf", "dnf 缓存"),
-        ("/var/log/journal", "systemd 日志"),
-        (str(Path.home() / ".cache"), "用户缓存 ~/.cache"),
+        ("/var/log/journal", "systemd 日志（实际按 7 天 vacuum，不是整目录删除）"),
     ]
     for path, label in targets:
         size = dir_size(path)
@@ -319,14 +507,25 @@ def do_clean(apply=False):
         actions.append(["journalctl", "--vacuum-time=7d"])
     results = []
     if apply:
+        if os.geteuid() != 0:
+            return {"plan": plan, "reclaimable_estimate": total,
+                    "note": "不自动 autoremove（防误卸）；想卸先 apt-get -s autoremove 看清单",
+                    "actions": [" ".join(a) for a in actions],
+                    "applied": False, "results": [],
+                    "error": "需要 root：sudo tuxmend clean --apply"}
         for cmd in actions:
             code, out, err = run(cmd, timeout=300)
             results.append({"cmd": " ".join(cmd), "code": code,
                             "output": (out or err)[-500:]})
+    ok = apply and results and all(r["code"] == 0 for r in results)
+    if apply and not actions:
+        ok = True
     return {"plan": plan, "reclaimable_estimate": total,
-            "note": "不自动 autoremove（防误卸）；想卸先 apt-get -s autoremove 看清单",
+            "note": "不自动 autoremove（防误卸）；想卸先 apt-get -s autoremove 看清单。"
+                    "不自动清理 ~/.cache（里面常有应用数据）",
             "actions": [" ".join(a) for a in actions],
-            "applied": apply, "results": results}
+            "applied": bool(ok), "results": results,
+            "error": None if (not apply or ok) else "部分清理命令失败，看 results"}
 
 
 # ---------- 初始化 ----------
@@ -345,12 +544,39 @@ def init_plan():
         steps.append({"name": "装基础工具（升级后手动）", "cmd": "MANUAL:pacman -S curl wget vim htop git ufw fail2ban"})
     steps.append({"name": "时区设为 Asia/Shanghai", "cmd": "timedatectl set-timezone Asia/Shanghai"})
     steps.append({"name": "开启 NTP 对时", "cmd": "timedatectl set-ntp true"})
-    if which("ufw"):
+    # 计划阶段 ufw/firewalld 可能还没装上，不能用 which() 决定要不要这一步
+    if pm == "apt-get" or which("ufw"):
         steps.append({"name": "防火墙放行 SSH 并启用",
                       "cmd": "UFW_SSH"})
+    elif pm in ("dnf", "yum") or which("firewall-cmd"):
+        steps.append({"name": "firewalld 放行 SSH 并启用",
+                      "cmd": "FIREWALLD_SSH"})
     steps.append({"name": "SSH 加固（改前备份 sshd_config）",
                   "cmd": "PermitRootLogin prohibit-password（手动确认密钥能登录后再关密码登录）"})
     return steps
+
+
+def _ssh_listen_ports():
+    """收集当前 SSH 端口：监听进程、SSH_CONNECTION、sshd -T、sshd_config。"""
+    ports = {x["port"] for x in listening_ports()
+             if x["process"] in ("sshd", "ssh")}
+    conn = os.environ.get("SSH_CONNECTION", "").split()
+    if len(conn) == 4 and conn[3].isdigit():
+        ports.add(int(conn[3]))
+    if which("sshd"):
+        _, out, _ = run(["sshd", "-T"])
+        for line in out.splitlines():
+            m = re.match(r"port\s+(\d+)", line.strip())
+            if m:
+                ports.add(int(m.group(1)))
+    try:
+        for line in _sshd_config_lines("/etc/ssh/sshd_config"):
+            m = re.match(r"port\s+(\d+)", line, re.I)
+            if m:
+                ports.add(int(m.group(1)))
+    except OSError:
+        pass
+    return ports
 
 
 def backup_file(path):
@@ -383,24 +609,11 @@ def do_init(apply=False):
                     break
                 continue
             if cmd == "UFW_SSH":
-                ports = {x["port"] for x in listening_ports()
-                         if x["process"] in ("sshd", "ssh")}
-                conn = os.environ.get("SSH_CONNECTION", "").split()
-                if len(conn) == 4 and conn[3].isdigit():
-                    ports.add(int(conn[3]))
-                if which("sshd"):
-                    _, out, _ = run(["sshd", "-T"])
-                    for line in out.splitlines():
-                        m = re.match(r"port\s+(\d+)", line.strip())
-                        if m:
-                            ports.add(int(m.group(1)))
-                try:
-                    for line in Path("/etc/ssh/sshd_config").read_text(errors="ignore").splitlines():
-                        m = re.match(r"\s*Port\s+(\d+)", line)
-                        if m:
-                            ports.add(int(m.group(1)))
-                except OSError:
-                    pass
+                if not which("ufw"):
+                    results.append({"step": s["name"], "code": 1,
+                                    "output": "ufw 仍未安装，跳过启用防火墙；装好后手动 ufw allow <SSH端口>/tcp && ufw enable"})
+                    continue
+                ports = _ssh_listen_ports()
                 if not ports:
                     results.append({"step": s["name"], "code": 1,
                                     "output": "确认不了 SSH 端口，拒绝启用 ufw 防锁死；手动 ufw allow <端口>/tcp 后再 enable"})
@@ -413,17 +626,51 @@ def do_init(apply=False):
                 results.append({"step": s["name"], "code": code,
                                 "output": f"已放行 SSH 端口 {sorted(ports)} 并启用 ufw" if code == 0 else (out or err)[-300:]})
                 continue
+            if cmd == "FIREWALLD_SSH":
+                if not which("firewall-cmd"):
+                    results.append({"step": s["name"], "code": 1,
+                                    "output": "firewalld 仍未安装，跳过；装好后手动放行 SSH 再启用"})
+                    continue
+                ports = _ssh_listen_ports()
+                if not ports:
+                    results.append({"step": s["name"], "code": 1,
+                                    "output": "确认不了 SSH 端口，拒绝改 firewalld 防锁死；手动放行后再启用"})
+                    continue
+                if which("systemctl"):
+                    run(["systemctl", "enable", "--now", "firewalld"], timeout=60)
+                ok = True
+                err_text = ""
+                for port in sorted(ports):
+                    code, out, err = run(["firewall-cmd", "--permanent",
+                                          f"--add-port={port}/tcp"])
+                    ok = ok and code == 0
+                    err_text = out or err
+                code, out, err = run(["firewall-cmd", "--reload"]) if ok else (1, "", err_text or "allow 失败")
+                results.append({"step": s["name"], "code": code,
+                                "output": f"已放行 SSH 端口 {sorted(ports)} 并重载 firewalld" if code == 0 else (out or err)[-300:]})
+                continue
             if cmd.startswith("PermitRootLogin"):
                 bak = backup_file("/etc/ssh/sshd_config")
                 results.append({"step": s["name"], "code": 0,
                                 "output": f"已备份 {bak}；SSH 加固请手动改，防锁死"})
                 continue
-            code, out, err = run(["bash", "-c", cmd], timeout=1800)
+            try:
+                argv = shlex.split(cmd)
+            except ValueError as e:
+                results.append({"step": s["name"], "code": 1, "output": f"命令解析失败：{e}"})
+                break
+            if not argv:
+                results.append({"step": s["name"], "code": 1, "output": "空命令，已跳过"})
+                break
+            code, out, err = run(argv, timeout=1800)
             results.append({"step": s["name"], "code": code,
                             "output": (out or err)[-500:]})
             if code != 0:
                 break
-    return {"steps": steps, "applied": apply, "results": results}
+    failed = any(r.get("code") for r in results)
+    return {"steps": steps, "applied": bool(apply and results and not failed),
+            "results": results,
+            "error": None if (not apply or not failed) else "部分初始化步骤失败，看 results"}
 
 
 # ================= update：更新补丁 =================
@@ -513,6 +760,44 @@ def _apt_pending():
     return len(pkgs), security, pkgs[:50]
 
 
+_RPM_ARCHES = {
+    "x86_64", "aarch64", "i386", "i686", "noarch", "ppc64", "ppc64le",
+    "s390x", "armv7hl", "armv6hl", "src", "ia64",
+}
+
+
+def _parse_rpm_check_update(out):
+    """解析 dnf/yum check-update：三列 name.arch / version / repo。
+    长包名可能折到下一行；Obsoleting Packages 之后的不是待升级列表本身。"""
+    pkgs = []
+    carry = None
+    for raw in (out or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.lower().startswith("obsoleting"):
+            break
+        parts = line.split()
+        if carry and len(parts) == 2:
+            parts = [carry, parts[0], parts[1]]
+            carry = None
+        elif len(parts) == 1 and "." in parts[0] and not parts[0].endswith(":"):
+            carry = parts[0]
+            continue
+        else:
+            carry = None
+        if len(parts) < 3:
+            continue
+        name_arch, version = parts[0], parts[1]
+        if "." not in name_arch or not re.search(r"\d", version):
+            continue
+        arch = name_arch.rsplit(".", 1)[-1]
+        if arch not in _RPM_ARCHES:
+            continue
+        pkgs.append(name_arch)
+    return pkgs
+
+
 def _dnf_pending(pm):
     """dnf/yum 待更新与安全更新数。--cacheonly 保证只读（不刷新元数据），
     代价是结果可能不是最新，detail 里会说明。check-update 退出码 100=有更新。"""
@@ -520,12 +805,11 @@ def _dnf_pending(pm):
         code, out, _ = run([pm, "-q", "--cacheonly", "check-update"] + extra,
                            timeout=120)
         if code not in (0, 100):
+            # 部分旧 yum 不认 --cacheonly，退回 -C
+            code, out, _ = run([pm, "-q", "-C", "check-update"] + extra, timeout=120)
+        if code not in (0, 100):
             return None, []
-        pkgs = []
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) >= 3 and "." in parts[0] and parts[2].startswith("@"):
-                pkgs.append(parts[0])
+        pkgs = _parse_rpm_check_update(out)
         return len(pkgs), pkgs[:50]
     total, pkgs = count([])
     security, _ = count(["--security"])
@@ -1000,13 +1284,14 @@ def _write_resolv_conf(servers, old):
         lines.append("search " + " ".join(old["search"]))
     if old["options"]:
         lines.append("options " + " ".join(old["options"]))
-    tmp = p.with_name(".resolv.conf.tuxmend.tmp")
-    tmp.write_text("\n".join(lines) + "\n")
+    if p.is_symlink():
+        raise OSError("resolv.conf 是符号链接，拒绝直写")
+    mode = 0o644
     try:
-        shutil.copymode(p, tmp)
+        mode = p.stat().st_mode & 0o777
     except OSError:
         pass
-    os.replace(tmp, p)
+    _atomic_write(p, "\n".join(lines) + "\n", mode=mode)
 
 
 def _dns_works(test_domains=None):
@@ -1680,7 +1965,12 @@ def _doctor_from_update(update, m, checks):
     pending = next((update[k] for k in ("pending", "count", "updates", "pending_updates")
                     if isinstance(update.get(k), int)), None)
     security = update.get("security") or update.get("security_updates") or 0
+    reboot_info = update.get("reboot")
     reboot = bool(update.get("reboot_required"))
+    if isinstance(reboot_info, dict):
+        reboot = reboot or bool(reboot_info.get("required"))
+    elif reboot_info is True:
+        reboot = True
     detail = update.get("conclusion") or update.get("detail") or (
         f"{pending} 个待更新" + (f"，其中安全更新 {security} 个" if security else "")
         if pending is not None else "更新状态见详情")
@@ -1805,6 +2095,25 @@ def _doctor_from_audit(a, checks):
         checks.append(_check("其他安全巡检", level, detail, fix))
 
 
+def _doctor_from_logins(report, checks):
+    if not report:
+        return
+    if report.get("bruteforce"):
+        top = "，".join(f"{x['ip']}×{x['count']}" for x in report["bruteforce"][:5])
+        checks.append(_check(
+            "SSH 暴破", "red", f"高频失败来源：{top}",
+            "sudo tuxmend logins   # 看来源 IP；确认后可用 fail2ban 或安全组限源"))
+    if report.get("new_ips"):
+        checks.append(_check(
+            "登录来源", "yellow",
+            "新出现的成功登录 IP：" + ", ".join(report["new_ips"][:8]),
+            "sudo tuxmend logins   # 核对是不是自己的新出口 IP"))
+    elif report.get("success_ips") and not report.get("bruteforce"):
+        checks.append(_check(
+            "登录来源", "green",
+            "近期成功登录 IP：" + ", ".join(report["success_ips"][:8])))
+
+
 def doctor(update=None, dns=None, disk=None, monitor_data=None, audit_data=None):
     """一键体检：汇总成扎啤版红黄绿 + 每条可复制修复命令 + 总分。
 
@@ -1832,6 +2141,7 @@ def doctor(update=None, dns=None, disk=None, monitor_data=None, audit_data=None)
     _doctor_from_dns(dns, checks)
     checks.append(_time_sync())
     _doctor_from_audit(a, checks)
+    _doctor_from_logins(logins_report(), checks)
 
     counts = {lv: sum(1 for c in checks if c["level"] == lv)
               for lv in ("green", "yellow", "red")}
@@ -2379,11 +2689,8 @@ def _fleet_save(hosts, path=None):
     p = _fleet_path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(p.parent, 0o700)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps({"hosts": hosts}, ensure_ascii=False, indent=2) + "\n",
-                   encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, p)
+    _atomic_write(p, json.dumps({"hosts": hosts}, ensure_ascii=False, indent=2) + "\n",
+                  mode=0o600)
     return p
 
 
@@ -2396,7 +2703,13 @@ def _fleet_validate(name, host, user, port):
         raise ValueError("主机名 name 不能为空、不能带空格，如 bj-02、hk-01")
     if not host or not re.fullmatch(r"[A-Za-z0-9._:\[\]-]+", host) or host.startswith("-"):
         raise ValueError(f"host 不合法：{host!r}，填 IP 或域名，如 1.2.3.4 / server.example.com")
-    if user and not re.fullmatch(r"[A-Za-z0-9._-]+", user):
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if ":" in bare:
+        try:
+            ipaddress.IPv6Address(bare)
+        except ValueError:
+            raise ValueError(f"host 不合法：{host!r}，IPv6 请写成 2001:db8::1 或 [2001:db8::1]")
+    if user and (user.startswith("-") or not re.fullmatch(r"[A-Za-z0-9._-]+", user)):
         raise ValueError(f"user 不合法：{user!r}，填登录用户名，如 root / ubuntu")
     try:
         port = int(port)
@@ -2405,6 +2718,24 @@ def _fleet_validate(name, host, user, port):
     if not 1 <= port <= 65535:
         raise ValueError(f"SSH 端口超出 1-65535：{port}")
     return name, host, user, port
+
+
+def _fleet_identity_file(identity_file):
+    """校验 SSH 私钥路径：拒绝选项形态、空字节与换行，避免被当成 ssh 参数。"""
+    if identity_file is None or identity_file == "":
+        return None
+    ident = str(identity_file).strip()
+    if (not ident or ident.startswith("-") or "\x00" in ident
+            or "\n" in ident or "\r" in ident):
+        raise ValueError(f"identity_file 不合法：{identity_file!r}，填本机私钥路径")
+    return str(Path(ident).expanduser())
+
+
+def _fleet_ssh_dest(user, host):
+    """拼 ssh 目标；IPv6 必须加方括号，否则会被当成 host:port。"""
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    host_part = f"[{bare}]" if ":" in bare else bare
+    return f"{user}@{host_part}" if user else host_part
 
 
 def fleet_list(path=None):
@@ -2422,8 +2753,9 @@ def fleet_add(name, host, user=None, port=22, identity_file=None, path=None):
     if any(h.get("name") == name for h in hosts):
         raise ValueError(f"主机名 {name} 已存在，先删掉旧的再加（防悄悄改指向）")
     entry = {"name": name, "host": host, "user": user, "port": port}
-    if identity_file:
-        entry["identity_file"] = str(Path(identity_file).expanduser())
+    ident = _fleet_identity_file(identity_file)
+    if ident:
+        entry["identity_file"] = ident
     hosts.append(entry)
     _fleet_save(hosts, path)
     return dict(entry)
@@ -2463,15 +2795,25 @@ def _fleet_check_one(entry, timeout):
     if any(k in entry for k in ("password", "passwd", "pass")):
         result["error"] = "配置里不许存密码，已拒绝连接；删掉 password 字段，改用 ssh 密钥登录"
         return result
-    dest = f"{user}@{host}" if user else host
+    dest = _fleet_ssh_dest(user, host)
     connect_timeout = max(1, min(10, int(timeout) - 2)) if timeout > 3 else max(1, int(timeout))
     cmd = ["ssh", "-o", "BatchMode=yes",                    # 不交互、不问密码
            "-o", "StrictHostKeyChecking=accept-new",        # 首次自动记指纹，之后指纹变了拒绝
            "-o", f"ConnectTimeout={connect_timeout}",
            "-p", str(port)]
-    if entry.get("identity_file"):
-        cmd += ["-i", str(Path(entry["identity_file"]).expanduser()),
-                "-o", "IdentitiesOnly=yes"]
+    try:
+        ident = _fleet_identity_file(entry.get("identity_file"))
+    except ValueError as e:
+        result["error"] = f"配置不合法：{e}"
+        return result
+    if ident:
+        ipath = Path(ident)
+        if ipath.is_symlink() or not ipath.is_file():
+            result["error"] = f"密钥文件不存在或不是普通文件：{ident}"
+            return result
+        cmd += ["-i", ident, "-o", "IdentitiesOnly=yes"]
+    hostkey = "yes" if entry.get("strict_host_key") else "accept-new"
+    cmd[4] = f"StrictHostKeyChecking={hostkey}"
     cmd += [dest, _FLEET_REMOTE_CMD]
     start = time.time()
     try:
@@ -2575,52 +2917,557 @@ def print_fleet(r):
                 print(f"    {line}")
 
 
+# ================= startup / logins / notify / token / audit =================
+PROTECTED_UNITS = {
+    "ssh.service", "sshd.service", "ssh.socket", "sshd.socket",
+    "networking.service", "systemd-networkd.service", "systemd-networkd.socket",
+    "NetworkManager.service", "network.service",
+    "ufw.service", "firewalld.service", "nftables.service", "iptables.service",
+    "systemd-journald.service", "systemd-journald.socket",
+    "dbus.service", "dbus.socket", "systemd-logind.service",
+    "systemd-udevd.service", "systemd-udevd-kernel.socket",
+    "systemd-resolved.service", "systemd-timesyncd.service",
+    "cron.service", "crond.service", "rsyslog.service",
+    "getty@tty1.service", "serial-getty@ttyS0.service",
+    "tuxmend-web.service", "tuxmend-doctor.service", "tuxmend-doctor.timer",
+}
+OPTIONAL_UNITS = {
+    "bluetooth.service": "服务器通常用不到蓝牙",
+    "cups.service": "服务器通常用不到打印",
+    "cups-browsed.service": "打印发现服务，服务器通常可关",
+    "avahi-daemon.service": "局域网服务发现，公网机器通常可关",
+    "ModemManager.service": "服务器通常没有调制解调器",
+    "whoopsie.service": "Ubuntu 错误上报，可按需关闭",
+    "apport.service": "崩溃收集，可按需关闭",
+    "snapd.service": "不用 snap 包的话可考虑关闭",
+    "unattended-upgrades.service": "建议保留，除非你有别的自动更新方案",
+}
+_UNIT_RE = re.compile(r"^[A-Za-z0-9:_.@\\-]+$")
+_BRUTE_THRESHOLD = 8
+_LOGIN_FAIL_RE = re.compile(
+    r"(?:Failed password|Invalid user|authentication failure).*?(?:from|rhost=)\s*([0-9a-fA-F:.]+)",
+    re.I)
+_LOGIN_OK_RE = re.compile(
+    r"Accepted (?:password|publickey|keyboard-interactive/\w+) for \S+ from ([0-9a-fA-F:.]+)",
+    re.I)
+
+
+def _tuxmend_home_dir():
+    if os.geteuid() == 0:
+        return Path("/var/lib/tuxmend")
+    return Path.home() / ".config" / "tuxmend"
+
+
+def web_token_path():
+    return _tuxmend_home_dir() / "web.token"
+
+
+def load_or_create_web_token(explicit=None, path=None):
+    """读取或生成面板 token。explicit 优先；否则用 0600 文件，绝不写进 unit/命令行。"""
+    if explicit:
+        return str(explicit), False, None
+    p = Path(path) if path else web_token_path()
+    if p.is_symlink():
+        raise OSError(f"{p} 是符号链接，拒绝读取 token")
+    if p.is_file():
+        token = p.read_text(encoding="utf-8").strip()
+        if token:
+            try:
+                os.chmod(p, 0o600)
+            except OSError:
+                pass
+            return token, False, str(p)
+    token = secrets.token_urlsafe(32)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(p.parent, 0o700)
+    except OSError:
+        pass
+    _atomic_write(p, token + "\n", mode=0o600)
+    return token, True, str(p)
+
+
+def show_web_token(path=None):
+    p = Path(path) if path else web_token_path()
+    if p.is_symlink() or not p.is_file():
+        return None, f"还没有 token 文件：{p}。先跑一次 tuxmend web 会自动生成。"
+    token = p.read_text(encoding="utf-8").strip()
+    if not token:
+        return None, f"token 文件是空的：{p}"
+    return token, str(p)
+
+
+def audit_log_path():
+    return _tuxmend_home_dir() / "web-audit.jsonl"
+
+
+def append_audit_log(action, mode, ok, summary, path=None):
+    """记录面板写操作。不写 token、webhook 密钥等敏感值。"""
+    p = Path(path) if path else audit_log_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    rec = {
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "action": str(action),
+        "mode": str(mode),
+        "ok": bool(ok),
+        "summary": str(summary)[:500],
+    }
+    line = json.dumps(rec, ensure_ascii=False) + "\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(p), flags, 0o600)
+    try:
+        os.write(fd, line.encode("utf-8"))
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
+    return rec
+
+
+def read_audit_log(limit=30, path=None):
+    p = Path(path) if path else audit_log_path()
+    if not p.is_file() or p.is_symlink():
+        return []
+    try:
+        lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines[-max(1, int(limit)):]:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            out.append(rec)
+    return out
+
+
+def _normalize_unit(name):
+    raw = str(name or "").strip()
+    if raw.endswith(".timer"):
+        unit = raw
+    elif raw.endswith(".service"):
+        unit = raw
+    else:
+        unit = raw + ".service"
+    if not _UNIT_RE.fullmatch(unit) or unit.startswith("-"):
+        raise ValueError(f"单元名不合法：{name!r}")
+    return unit
+
+
+def _unit_protected(unit):
+    base = unit.split("/")[-1]
+    if base in PROTECTED_UNITS:
+        return True
+    stem = base.split(".")[0].split("@")[0]
+    return stem in {"ssh", "sshd", "networking", "systemd-networkd",
+                    "NetworkManager", "ufw", "firewalld", "systemd-journald",
+                    "dbus", "systemd-logind", "systemd-udevd"}
+
+
+def startup_report():
+    """列出 enabled 服务并分类。非 systemd 时优雅降级。"""
+    if not _systemd_running():
+        return {"systemd": False, "units": [],
+                "note": "这台机器没跑 systemd（容器/WSL？），无法列出开机自启服务"}
+    code, out, err = run(["systemctl", "list-unit-files", "--type=service",
+                          "--state=enabled", "--no-legend", "--no-pager"], timeout=30)
+    if code != 0:
+        return {"systemd": True, "units": [],
+                "note": f"读不到 enabled 服务：{(err or out)[:200]}"}
+    units = []
+    for line in out.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        name = parts[0]
+        if not name.endswith(".service"):
+            continue
+        if _unit_protected(name):
+            klass, advice = "protected", "核心服务，禁止禁用"
+        elif name in OPTIONAL_UNITS:
+            klass = "optional"
+            advice = OPTIONAL_UNITS[name]
+        else:
+            klass, advice = "keep", "未见明显问题，不确定就先留着"
+        units.append({"unit": name, "class": klass, "advice": advice,
+                      "enabled": True})
+    units.sort(key=lambda x: ({"protected": 0, "optional": 1, "keep": 2}[x["class"]],
+                              x["unit"]))
+    return {"systemd": True, "units": units,
+            "note": "只给建议。禁用前确认不是你正在用的业务服务。"}
+
+
+def do_startup(action="status", unit=None, apply=False):
+    result = {"action": action, "applied": False, "plan": [], "results": [],
+              "error": None, "report": startup_report()}
+    if action in (None, "status", "list"):
+        return result
+    if action not in ("disable", "enable"):
+        result["error"] = f"未知动作：{action}，用 status / disable / enable"
+        return result
+    try:
+        unit = _normalize_unit(unit)
+    except ValueError as e:
+        result["error"] = str(e)
+        return result
+    if action == "disable" and _unit_protected(unit):
+        result["error"] = f"{unit} 是核心服务，禁止禁用，防锁死或把网络/日志打挂"
+        return result
+    if not _systemd_running():
+        result["error"] = "这台机器没跑 systemd，无法开关自启服务"
+        return result
+    verb = "disable" if action == "disable" else "enable"
+    result["plan"] = [f"systemctl {verb} --now {unit}"]
+    if not apply:
+        result["hint"] = f"dry-run，未执行。确认后：sudo tuxmend startup {action} {unit} --apply"
+        return result
+    if os.geteuid() != 0:
+        result["error"] = f"需要 root：sudo tuxmend startup {action} {unit} --apply"
+        return result
+    code, out, err = run(["systemctl", verb, "--now", unit], timeout=60)
+    result["results"].append({"cmd": f"systemctl {verb} --now {unit}",
+                              "code": code, "output": (out or err)[-300:]})
+    result["applied"] = code == 0
+    if code != 0:
+        result["error"] = f"{verb} {unit} 失败：{(out or err)[-200:]}"
+    result["report"] = startup_report()
+    return result
+
+
+def print_startup(r):
+    report = r.get("report") or {}
+    print(report.get("note") or "")
+    labels = {"protected": "核心保护", "optional": "可考虑禁用", "keep": "建议保留"}
+    for u in report.get("units") or []:
+        print(f"[{labels.get(u['class'], u['class'])}] {u['unit']}  {u['advice']}")
+    for line in r.get("plan") or []:
+        print(f"计划：{line}")
+    if r.get("error"):
+        print(r["error"])
+    elif r.get("hint"):
+        print(r["hint"])
+    for res in r.get("results") or []:
+        print(f"$ {res['cmd']}  exit={res['code']} {res['output']}")
+
+
+def _read_text_tail(path, max_bytes=512000):
+    p = Path(path)
+    try:
+        data = p.read_bytes()
+    except OSError:
+        return ""
+    if len(data) > max_bytes:
+        data = data[-max_bytes:]
+    return data.decode("utf-8", "ignore")
+
+
+def _parse_login_blob(text, failed, success):
+    for line in (text or "").splitlines():
+        m = _LOGIN_FAIL_RE.search(line)
+        if m:
+            ip = m.group(1)
+            failed[ip] = failed.get(ip, 0) + 1
+            continue
+        m = _LOGIN_OK_RE.search(line)
+        if m:
+            success.add(m.group(1))
+
+
+def _parse_last_output(text, success):
+    for line in (text or "").splitlines():
+        if not line.strip() or line.startswith(("reboot", "wtmp", "btmp")):
+            continue
+        parts = line.split()
+        for tok in parts:
+            if _is_ip(tok) and not ipaddress.ip_address(tok).is_loopback:
+                success.add(tok)
+                break
+
+
+def logins_report():
+    """只读汇总近期成功登录 IP、新出现 IP、SSH 失败高频来源。"""
+    failed, success = {}, set()
+    sources = []
+    if which("journalctl"):
+        _, out, _ = run(["journalctl", "-u", "ssh", "-u", "sshd",
+                         "--since", "-7d", "--no-pager", "-q"], timeout=20)
+        if out:
+            _parse_login_blob(out, failed, success)
+            sources.append("journalctl")
+    for path in ("/var/log/auth.log", "/var/log/secure"):
+        text = _read_text_tail(path)
+        if text:
+            _parse_login_blob(text, failed, success)
+            sources.append(path)
+    if which("last"):
+        _, out, _ = run(["last", "-i", "-n", "80"], timeout=10)
+        if out:
+            _parse_last_output(out, success)
+            sources.append("last")
+    bruteforce = [{"ip": ip, "count": n}
+                  for ip, n in sorted(failed.items(), key=lambda x: (-x[1], x[0]))
+                  if n >= _BRUTE_THRESHOLD]
+    success_ips = sorted(success)
+    # 没有历史基线时，把“成功登录但不在常见内网”的公网 IP 标成需核对；
+    # 同时把失败次数很高、却从未成功登录过的 IP 视为异常来源。
+    new_ips = [ip for ip in success_ips
+               if _is_ip(ip) and ipaddress.ip_address(ip).is_global]
+    note = None
+    if not sources:
+        note = "读不到 journalctl / auth.log / secure / last，无法分析登录"
+    return {
+        "sources": sources,
+        "success_ips": success_ips,
+        "new_ips": new_ips,
+        "failed_by_ip": failed,
+        "failed_total": sum(failed.values()),
+        "bruteforce": bruteforce,
+        "note": note,
+    }
+
+
+def print_logins(r):
+    if r.get("note"):
+        print(r["note"])
+    print("成功登录 IP：" + (", ".join(r.get("success_ips") or []) or "无"))
+    if r.get("new_ips"):
+        print("需核对的公网成功登录 IP：" + ", ".join(r["new_ips"]))
+    print(f"SSH 失败合计 {r.get('failed_total') or 0} 次")
+    if r.get("bruteforce"):
+        print("暴破嫌疑：")
+        for item in r["bruteforce"]:
+            print(f"  {item['ip']}  {item['count']} 次")
+    else:
+        print("未发现达到阈值的暴破来源")
+    if r.get("sources"):
+        print("数据来源：" + ", ".join(r["sources"]))
+
+
+def notify_config_path(path=None):
+    return Path(path).expanduser() if path else Path.home() / ".config" / "tuxmend" / "notify.json"
+
+
+def _notify_https_url(url):
+    raw = str(url or "").strip()
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
+        raise ValueError(f"通知地址必须是不含账号密码的 https URL：{url!r}")
+    return raw
+
+
+def notify_load(path=None):
+    p = notify_config_path(path)
+    if not p.exists():
+        return {}
+    if p.is_symlink():
+        raise ValueError(f"{p} 是符号链接，拒绝读取通知配置")
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise ValueError(f"通知配置读不了：{p}（{e}）") from e
+    if not isinstance(data, dict):
+        raise ValueError("通知配置必须是 JSON 对象")
+    return data
+
+
+def notify_save(cfg, path=None):
+    p = notify_config_path(path)
+    clean = {}
+    if cfg.get("webhook"):
+        clean["webhook"] = _notify_https_url(cfg["webhook"])
+    if cfg.get("wecom_webhook"):
+        clean["wecom_webhook"] = _notify_https_url(cfg["wecom_webhook"])
+    if cfg.get("telegram_bot_token"):
+        token = str(cfg["telegram_bot_token"]).strip()
+        if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+            raise ValueError("Telegram bot token 格式不对")
+        clean["telegram_bot_token"] = token
+    if cfg.get("telegram_chat_id"):
+        chat = str(cfg["telegram_chat_id"]).strip()
+        if not re.fullmatch(r"-?[0-9]+", chat):
+            raise ValueError("Telegram chat_id 必须是数字")
+        clean["telegram_chat_id"] = chat
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(p.parent, 0o700)
+    except OSError:
+        pass
+    _atomic_write(p, json.dumps(clean, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+    return p
+
+
+def notify_redact(cfg):
+    out = {}
+    if cfg.get("webhook"):
+        out["webhook"] = "已配置"
+    if cfg.get("wecom_webhook"):
+        out["wecom_webhook"] = "已配置"
+    if cfg.get("telegram_bot_token"):
+        out["telegram_bot_token"] = "已配置"
+    if cfg.get("telegram_chat_id"):
+        out["telegram_chat_id"] = str(cfg["telegram_chat_id"])
+    return out
+
+
+def notify_payloads(text, cfg):
+    """构造推送目标。返回 [(kind, url, payload_dict), ...]，不含日志用的密钥副本。"""
+    body = str(text or "")[:3500]
+    out = []
+    if cfg.get("webhook"):
+        out.append(("webhook", cfg["webhook"],
+                    {"source": "tuxmend", "text": body}))
+    if cfg.get("wecom_webhook"):
+        out.append(("wecom", cfg["wecom_webhook"],
+                    {"msgtype": "text", "text": {"content": body}}))
+    if cfg.get("telegram_bot_token") and cfg.get("telegram_chat_id"):
+        url = ("https://api.telegram.org/bot" + cfg["telegram_bot_token"]
+               + "/sendMessage")
+        out.append(("telegram", url,
+                    {"chat_id": cfg["telegram_chat_id"], "text": body}))
+    return out
+
+
+def notify_send(text, path=None, opener=None):
+    cfg = notify_load(path)
+    targets = notify_payloads(text, cfg)
+    if not targets:
+        return {"sent": 0, "results": [], "error": "还没配置通知渠道，先写 ~/.config/tuxmend/notify.json 或跑 notify set"}
+    results = []
+    for kind, url, payload in targets:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=data, method="POST",
+            headers={"Content-Type": "application/json; charset=utf-8"})
+        try:
+            open_fn = opener or urllib.request.urlopen
+            with open_fn(req, timeout=10) as resp:
+                code = getattr(resp, "status", 200)
+            results.append({"kind": kind, "ok": 200 <= int(code) < 300, "code": int(code)})
+        except Exception as e:  # noqa: BLE001
+            results.append({"kind": kind, "ok": False, "error": type(e).__name__})
+    ok = all(r["ok"] for r in results)
+    return {"sent": sum(1 for r in results if r["ok"]), "results": results,
+            "error": None if ok else "部分通知发送失败"}
+
+
+def notify_summary_from_doctor(doc):
+    reds = [c for c in (doc.get("checks") or []) if c.get("level") == "red"]
+    yellows = [c for c in (doc.get("checks") or []) if c.get("level") == "yellow"]
+    lines = [f"tuxmend 体检 {doc.get('score')}/100（{doc.get('grade')}） {doc.get('host') or ''}".strip(),
+             doc.get("conclusion") or ""]
+    for c in reds[:8]:
+        lines.append(f"红 {c.get('name')}：{c.get('detail')}")
+    if not reds:
+        for c in yellows[:5]:
+            lines.append(f"黄 {c.get('name')}：{c.get('detail')}")
+    return "\n".join(x for x in lines if x)
+
+
+def maybe_notify_doctor(doc, force=False, path=None):
+    if not force and doc.get("level") != "red" and not any(
+            c.get("level") == "red" for c in (doc.get("checks") or [])):
+        return None
+    try:
+        return notify_send(notify_summary_from_doctor(doc), path=path)
+    except ValueError as e:
+        return {"sent": 0, "results": [], "error": str(e)}
+
+
+def do_optimize_restore(apply=False, sysctl_file=None, state_dir=None):
+    """把 optimize 改过的 sysctl / fstrim 还原为记录的原值。默认 dry-run。"""
+    result = {"applied": False, "plan": [], "results": [], "error": None}
+    try:
+        state = _state_load(state_dir)
+    except ValueError as e:
+        result["error"] = str(e)
+        return result
+    originals = state.get("sysctl_originals") or {}
+    target = Path(sysctl_file or SYSCTL_FILE)
+    if originals:
+        for key, value in sorted(originals.items()):
+            if key in OPTIMIZE_SYSCTL and value is not None and \
+                    re.fullmatch(r"[A-Za-z0-9_.-]+", str(value)):
+                result["plan"].append(f"sysctl -w {key}={value}")
+    if target.exists():
+        result["plan"].append(f"删除 {target}（仅限 tuxmend 管理的文件）")
+    if state.get("fstrim_enabled_by_tuxmend") or state.get("fstrim_enable_pending"):
+        result["plan"].append("systemctl disable --now fstrim.timer")
+    if not result["plan"]:
+        result["hint"] = "没有可还原的 optimize 记录"
+        return result
+    if not apply:
+        result["hint"] = "dry-run，未执行。确认后：sudo tuxmend optimize --restore --apply"
+        return result
+    if os.geteuid() != 0:
+        result["error"] = "需要 root：sudo tuxmend optimize --restore --apply"
+        return result
+    for key, value in sorted(originals.items()):
+        if key in OPTIMIZE_SYSCTL and value is not None and \
+                re.fullmatch(r"[A-Za-z0-9_.-]+", str(value)):
+            code, out, err = run(["sysctl", "-w", f"{key}={value}"])
+            result["results"].append({"step": f"还原 {key}={value}", "code": code,
+                                      "output": (out or err)[-200:]})
+    if target.exists() and not target.is_symlink():
+        try:
+            ours = MANAGED_MARKER in target.read_text(errors="ignore")
+        except OSError:
+            ours = False
+        if ours:
+            try:
+                target.unlink()
+                result["results"].append({"step": f"删 {target}", "code": 0, "output": "已删除"})
+            except OSError as e:
+                result["results"].append({"step": f"删 {target}", "code": 1, "output": str(e)})
+        else:
+            result["results"].append({"step": f"删 {target}", "code": 1,
+                                      "output": "不是 tuxmend 管理的文件，拒绝删除"})
+    if (state.get("fstrim_enabled_by_tuxmend") or state.get("fstrim_enable_pending")) \
+            and _systemd_running():
+        code, out, err = run(["systemctl", "disable", "--now", "fstrim.timer"])
+        result["results"].append({"step": "停用 fstrim.timer", "code": code,
+                                  "output": (out or err)[-200:]})
+    failed = [x for x in result["results"] if x["code"] != 0]
+    result["applied"] = not failed
+    if failed:
+        result["error"] = "部分还原失败，看 results"
+    return result
+
+
 # =====================================================================
-# web 只读网页面板（片段：粘贴进 linux_guardian.py 即可，零依赖）
-# 依赖主文件已有函数：monitor() / audit() / doctor() / listening_ports()
-#   若主文件还有 update_check() / dns_check() / disk_report()，
-#   doctor 会带上这三份数据（与 CLI doctor 口径一致）；某个失败则传
-#   None 降级标黄，不拖垮整个面板。
-# 路由（仅 GET，其余方法 405）：
-#   GET /              HTML 面板（内嵌 CSS/JS，无任何外链）
-#   GET /api/doctor    体检结果 JSON（缓存 60 秒，防刷/防重复跑重检查）
-#   GET /api/monitor   监控快照 JSON
-#   GET /api/ports     监听端口 JSON {"ports": [...], "count": n}
-#   GET /api/audit     安全巡检 JSON
-# 鉴权：绑定 loopback（127.0.0.1/::1/localhost）且未给 token 时免鉴权；
-#   绑定非 loopback（含 0.0.0.0/::/空地址/主机名）必须有 token，
-#   未给则用 secrets 自动生成。给了 token 则 loopback 也要验。
-#   token 传法：请求头 X-Tuxmend-Token 或查询串 ?token=...，
-#   比较用 secrets.compare_digest。访问日志已关闭，防 ?token= 进日志。
-# 本面板只读：不提供任何修复/执行接口，不改系统配置。
-# CLI 接线示例（主文件 main() 里）：
-#   p = sub.add_parser("web"); p.add_argument("--host", default="127.0.0.1")
-#   p.add_argument("--port", type=int, default=8765)
-#   p.add_argument("--token", default=None)
-#   ... elif args.cmd == "web": return do_web(args.host, args.port, args.token)
+# web 安全可控操作面板（零依赖，内嵌 HTML/CSS/JS）
+# 默认 127.0.0.1 + token；写操作需 Origin/Host + CSRF，且两步确认。
+# --readonly 时所有写接口 405，前端隐藏操作按钮。
+# SSH 关密码、防火墙重置等防锁死动作只给指引，不在网页执行。
 # =====================================================================
 import html
 import http.server
-import ipaddress
-import json
-import secrets
-import socket
-import sys
-import threading
-import time
-import urllib.parse
 
 _WEB_DOCTOR_CACHE_SECONDS = 60
-_WEB_ROUTES = ("/", "/api/doctor", "/api/monitor", "/api/ports", "/api/audit")
+_WEB_ROUTES = (
+    "/", "/api/session", "/api/doctor", "/api/monitor", "/api/ports", "/api/audit",
+    "/api/clean", "/api/update", "/api/optimize", "/api/startup", "/api/fleet",
+    "/api/logins", "/api/audit-log",
+)
+_WEB_WRITE_ACTIONS = {
+    "clean", "update", "optimize", "optimize_restore",
+    "startup_disable", "startup_enable", "fleet_check",
+}
 _WEB_CSP = ("default-src 'none'; style-src 'unsafe-inline'; "
             "script-src 'unsafe-inline'; connect-src 'self'; "
             "img-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
             "form-action 'none'")
+_WEB_MAX_BODY = 65536
+_WEB_CONFIRM_TTL = 120
 
 
 def _web_is_loopback(host):
-    """host 是否只绑本机回环。认不出的主机名一律按非 loopback 处理
-    （宁可多要一个 token，不可裸奔）。"""
+    """host 是否只绑本机回环。认不出的主机名一律按非 loopback 处理。"""
     h = str(host or "").strip().lower().strip("[]")
     if h == "localhost":
         return True
@@ -2643,7 +3490,6 @@ def _web_human(n):
 
 
 def _web_pct(value):
-    """百分比夹到 0-100；None/非法返回 None。"""
     try:
         return max(0.0, min(100.0, float(value)))
     except (TypeError, ValueError):
@@ -2657,8 +3503,6 @@ def _web_bar_level(pct, yellow_at, red_at):
 
 
 def _web_run_doctor():
-    """跑一次 doctor（只读）。update/dns/disk 三个辅助检查各自容错：
-    哪个抛错就传 None，doctor 内部会把对应条目标黄，不假装绿。"""
     kwargs = {}
     for func_name, key in (("update_check", "update"), ("dns_check", "dns"),
                            ("disk_report", "disk")):
@@ -2666,18 +3510,19 @@ def _web_run_doctor():
         if callable(fn):
             try:
                 kwargs[key] = fn()
-            except Exception:  # noqa: BLE001 降级，不拖垮面板
+            except Exception:  # noqa: BLE001
                 kwargs[key] = None
-    return doctor(**kwargs)  # noqa: F821 主文件函数
+    return doctor(**kwargs)
 
 
-def _web_doctor_cached(server):
-    """doctor 结果缓存 60 秒（monotonic 计时）；锁防并发重复跑重检查。"""
+def _web_doctor_cached(server, refresh=False):
     cache = server.tuxmend_doctor_cache
-    if cache["data"] is not None and time.monotonic() < cache["expires"]:
+    if (not refresh and cache["data"] is not None
+            and time.monotonic() < cache["expires"]):
         return cache["data"]
     with server.tuxmend_doctor_lock:
-        if cache["data"] is not None and time.monotonic() < cache["expires"]:
+        if (not refresh and cache["data"] is not None
+                and time.monotonic() < cache["expires"]):
             return cache["data"]
         data = _web_run_doctor()
         cache["data"] = data
@@ -2685,58 +3530,117 @@ def _web_doctor_cached(server):
         return data
 
 
+def _web_safe_actions_for_check(check):
+    name = str((check or {}).get("name") or "")
+    if name == "系统更新" and check.get("level") != "green":
+        return "update"
+    return None
+
+
+def _web_preview_action(action, params=None):
+    params = params or {}
+    if action not in _WEB_WRITE_ACTIONS:
+        raise ValueError(f"不支持的操作：{action}")
+    if action == "clean":
+        plan = do_clean(apply=False)
+        return {"action": action, "title": "清理缓存和旧日志",
+                "plan": plan, "needs_root": True,
+                "warning": "不会 autoremove，也不会清 ~/.cache"}
+    if action == "update":
+        plan = do_update(apply=False)
+        return {"action": action, "title": "仅安装安全更新",
+                "plan": plan, "needs_root": True,
+                "warning": "永不自动重启；安全门不过会拒绝执行"}
+    if action == "optimize":
+        plan = do_optimize(apply=False)
+        return {"action": action, "title": "应用可逆系统优化",
+                "plan": plan, "needs_root": True,
+                "warning": "只动 swappiness / somaxconn / BBR / fstrim"}
+    if action == "optimize_restore":
+        plan = do_optimize_restore(apply=False)
+        return {"action": action, "title": "还原 optimize 原值",
+                "plan": plan, "needs_root": True,
+                "warning": "按 state.json 记录还原，不碰其他 sysctl"}
+    if action in ("startup_disable", "startup_enable"):
+        unit = params.get("unit")
+        verb = "disable" if action.endswith("disable") else "enable"
+        plan = do_startup(verb, unit, apply=False)
+        return {"action": action, "title": f"{verb} {unit}",
+                "plan": plan, "needs_root": True, "unit": unit,
+                "warning": "核心服务会被白名单拦截"}
+    if action == "fleet_check":
+        plan = {"hosts": fleet_list(), "note": "只读 SSH 巡检，不改远程机器"}
+        return {"action": action, "title": "刷新多机巡检",
+                "plan": plan, "needs_root": False,
+                "warning": "只会连接你自己登记的机器"}
+    raise ValueError(f"不支持的操作：{action}")
+
+
+def _web_apply_action(action, params=None):
+    params = params or {}
+    if action == "clean":
+        return do_clean(apply=True)
+    if action == "update":
+        return do_update(apply=True)
+    if action == "optimize":
+        return do_optimize(apply=True)
+    if action == "optimize_restore":
+        return do_optimize_restore(apply=True)
+    if action in ("startup_disable", "startup_enable"):
+        verb = "disable" if action.endswith("disable") else "enable"
+        return do_startup(verb, params.get("unit"), apply=True)
+    if action == "fleet_check":
+        return fleet_check()
+    raise ValueError(f"不支持的操作：{action}")
+
+
 _WEB_CSS = """
+:root{--bg:#f4f6f8;--card:#fff;--text:#1c2733;--muted:#5b6b7a;--line:#dde4ea;--btn:#1c2733;--btntext:#fff}
+@media (prefers-color-scheme:dark){
+:root{--bg:#12161c;--card:#1b2129;--text:#e8eef4;--muted:#9aabba;--line:#2b3540;--btn:#e8eef4;--btntext:#12161c}
+}
 *{box-sizing:border-box}
-body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
-background:#f4f6f8;color:#1c2733}
-.wrap{max-width:960px;margin:0 auto;padding:20px 16px 32px}
+body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text)}
+.wrap{max-width:1040px;margin:0 auto;padding:20px 16px 40px}
 h1{font-size:22px;margin:0 0 4px}
-.sub{color:#5b6b7a;font-size:13px;margin-bottom:16px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}
-.card{background:#fff;border:1px solid #dde4ea;border-radius:12px;padding:16px}
-.card h2{font-size:15px;margin:0 0 12px}
-.score{font-size:56px;font-weight:700;line-height:1}
-.score small{font-size:16px;color:#5b6b7a;font-weight:400}
+.sub,.muted{color:var(--muted);font-size:13px}
+.tabs{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}
+.tabs button,.btn{background:var(--btn);color:var(--btntext);border:none;border-radius:8px;padding:8px 12px;font-size:13px;cursor:pointer}
+.tabs button.ghost,.btn.ghost{background:transparent;color:var(--text);border:1px solid var(--line)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px}
+.score{font-size:48px;font-weight:700;line-height:1}
 .green{color:#1a9e4b}.yellow{color:#d99400}.red{color:#d92d20}
-.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
-.dot.green{background:#1a9e4b}.dot.yellow{background:#f5b301}.dot.red{background:#d92d20}
-.conclusion{margin:10px 0 6px;font-size:14px}
-.counts{color:#5b6b7a;font-size:13px}
 ul.checks{list-style:none;margin:0;padding:0}
-ul.checks li{padding:8px 0;border-bottom:1px solid #eef2f5;font-size:14px}
-ul.checks li:last-child{border-bottom:none}
-ul.checks code{display:block;margin-top:4px;background:#f4f6f8;border-radius:6px;
-padding:6px 8px;font-size:12px;white-space:pre-wrap;word-break:break-all;color:#40536a}
-.bar{height:10px;background:#e8edf1;border-radius:5px;overflow:hidden;margin:6px 0 4px}
-.bar>i{display:block;height:100%}
-.bar>i.green{background:#1a9e4b}.bar>i.yellow{background:#f5b301}.bar>i.red{background:#d92d20}
-.row{font-size:14px;margin-bottom:12px}
-.row:last-child{margin-bottom:0}
-.row .meta{color:#5b6b7a;font-size:12px}
-table{width:100%;border-collapse:collapse;font-size:14px}
-th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #eef2f5}
-th{color:#5b6b7a;font-weight:600;font-size:12px}
-button{background:#1c2733;color:#fff;border:none;border-radius:8px;
-padding:8px 16px;font-size:14px;cursor:pointer}
-button:disabled{opacity:.5;cursor:default}
-#status{margin-left:10px;color:#5b6b7a;font-size:13px}
-footer{margin-top:20px;color:#5b6b7a;font-size:13px;line-height:1.7}
+ul.checks li{padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
+code{display:block;margin-top:4px;background:var(--bg);border-radius:6px;padding:6px 8px;font-size:12px;white-space:pre-wrap;word-break:break-all}
+.row{display:flex;justify-content:space-between;gap:8px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
+.banner{padding:10px 12px;border-radius:8px;background:#fff4d6;color:#6a4b00;margin:10px 0}
+@media (prefers-color-scheme:dark){.banner{background:#3a2e12;color:#ffd98a}}
+#modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:center;justify-content:center;padding:16px}
+#modal.show{display:flex}
+.dialog{background:var(--card);border-radius:12px;max-width:640px;width:100%;padding:16px;max-height:80vh;overflow:auto}
+pre{white-space:pre-wrap;word-break:break-all;background:var(--bg);padding:10px;border-radius:8px;font-size:12px}
+.hidden{display:none}
+body[data-readonly="1"] .ops, body[data-readonly="1"] [data-action]{display:none}
 """
 
-# JS 只用 textContent/createElement 填数据，不拼 innerHTML，防数据里带标签注入。
-# token 从地址栏 ?token= 读出，刷新时放请求头，不写进页面源码。
-_WEB_JS = """
+_WEB_JS = r"""
 (function(){
   var token = new URLSearchParams(location.search).get('token') || '';
-  var btn = document.getElementById('refresh');
-  var status = document.getElementById('status');
-  function api(path){
-    var headers = {};
-    if (token) headers['X-Tuxmend-Token'] = token;
-    return fetch(path, {headers: headers}).then(function(r){
-      if (!r.ok) throw new Error(path + ' HTTP ' + r.status);
-      return r.json();
-    });
+  var csrf = document.querySelector('meta[name="tuxmend-csrf"]').getAttribute('content') || '';
+  var readonly = document.body.getAttribute('data-readonly') === '1';
+  function headers(json){
+    var h = {};
+    if (token) h['X-Tuxmend-Token'] = token;
+    if (csrf) h['X-Tuxmend-CSRF'] = csrf;
+    if (json) h['Content-Type'] = 'application/json';
+    return h;
+  }
+  function api(path, opt){
+    opt = opt || {};
+    return fetch(path, {method: opt.method || 'GET', headers: headers(!!opt.body), body: opt.body ? JSON.stringify(opt.body) : undefined})
+      .then(function(r){ return r.json().then(function(d){ if(!r.ok) throw new Error(d.detail || d.error || ('HTTP '+r.status)); return d; }); });
   }
   function el(tag, cls, text){
     var n = document.createElement(tag);
@@ -2744,199 +3648,222 @@ _WEB_JS = """
     if (text != null) n.textContent = text;
     return n;
   }
-  function pct(v){
-    var n = parseFloat(v);
-    return isNaN(n) ? null : Math.max(0, Math.min(100, n));
+  function showTab(id){
+    document.querySelectorAll('[data-panel]').forEach(function(p){ p.classList.toggle('hidden', p.getAttribute('data-panel') !== id); });
   }
-  function human(n){
-    n = parseFloat(n);
-    if (isNaN(n)) return '未知';
-    var units = ['B','K','M','G','T'];
-    for (var i = 0; i < units.length; i++){
-      if (Math.abs(n) < 1024) return n.toFixed(1) + units[i];
-      n /= 1024;
-    }
-    return n.toFixed(1) + 'P';
-  }
-  function barLevel(p, y, r){
-    if (p === null) return 'yellow';
-    return p >= r ? 'red' : p >= y ? 'yellow' : 'green';
-  }
-  function renderDoctor(d){
-    var score = document.getElementById('score');
-    score.textContent = (d.score == null ? '?' : d.score);
-    score.className = 'score ' + (d.level || 'yellow');
-    document.getElementById('grade').textContent =
-      d.grade ? (' ' + d.grade + ' 级') : '';
-    document.getElementById('conclusion').textContent = d.conclusion || '';
-    var c = d.counts || {};
-    document.getElementById('counts').textContent =
-      '绿 ' + (c.green || 0) + ' · 黄 ' + (c.yellow || 0) + ' · 红 ' + (c.red || 0);
-    var ul = document.getElementById('checks');
-    ul.textContent = '';
-    (d.checks || []).forEach(function(ch){
-      var li = el('li');
-      li.appendChild(el('span', 'dot ' + (ch.level || 'yellow')));
-      li.appendChild(el('strong', null, ch.name || ''));
-      li.appendChild(document.createTextNode('：' + (ch.detail || '')));
-      if (ch.fix_cmd) li.appendChild(el('code', null, ch.fix_cmd));
-      ul.appendChild(li);
-    });
-    if (d.time) document.getElementById('updated').textContent = d.time;
-  }
-  function renderMonitor(m){
-    var mem = m.memory || {};
-    var p = pct(mem.used_percent);
-    document.getElementById('mem-text').textContent =
-      '已用 ' + (p === null ? '未知' : p + '%') +
-      '，可用 ' + human(mem.available) + ' / ' + human(mem.total);
-    var bar = document.getElementById('mem-bar');
-    bar.style.width = (p === null ? 0 : p) + '%';
-    bar.className = barLevel(p, 85, 95);
-    var box = document.getElementById('disks');
-    box.textContent = '';
-    var disks = m.disks || [];
-    if (!disks.length) box.appendChild(el('div', 'row', '未读到磁盘信息'));
-    disks.forEach(function(dk){
-      var dp = pct(dk.used_percent);
-      var row = el('div', 'row');
-      row.appendChild(el('div', null,
-        dk.mount + '  已用 ' + (dp === null ? '未知' : dp + '%')));
-      var b = el('div', 'bar');
-      var fill = el('i', barLevel(dp, 80, 90));
-      fill.style.width = (dp === null ? 0 : dp) + '%';
-      b.appendChild(fill);
-      row.appendChild(b);
-      row.appendChild(el('div', 'meta',
-        '剩余 ' + human(dk.free) + ' / 共 ' + human(dk.total)));
-      box.appendChild(row);
-    });
-  }
-  function renderPorts(data){
-    var tbody = document.getElementById('ports-body');
-    tbody.textContent = '';
-    var ports = data.ports || [];
-    if (!ports.length){
-      var tr = el('tr');
-      var td = el('td', null, '无监听端口（或无权限读取）');
-      td.colSpan = 3;
-      tr.appendChild(td);
-      tbody.appendChild(tr);
-      return;
-    }
-    ports.forEach(function(p){
-      var tr = el('tr');
-      tr.appendChild(el('td', null, String(p.port)));
-      tr.appendChild(el('td', null, p.proto || ''));
-      tr.appendChild(el('td', null, p.process || '—'));
-      tbody.appendChild(tr);
-    });
-  }
-  btn.addEventListener('click', function(){
-    btn.disabled = true;
-    status.textContent = '刷新中…';
-    Promise.all([api('/api/doctor'), api('/api/monitor'), api('/api/ports')])
-      .then(function(r){
-        renderDoctor(r[0]); renderMonitor(r[1]); renderPorts(r[2]);
-        status.textContent = '已刷新（体检结果缓存 60 秒）';
-      })
-      .catch(function(e){ status.textContent = '刷新失败：' + e.message; })
-      .then(function(){ btn.disabled = false; });
+  document.querySelectorAll('[data-tab]').forEach(function(btn){
+    btn.addEventListener('click', function(){ showTab(btn.getAttribute('data-tab')); });
   });
+  var modal = document.getElementById('modal');
+  var pending = null;
+  function openModal(title, planText, confirmId){
+    document.getElementById('modal-title').textContent = title;
+    document.getElementById('modal-plan').textContent = planText;
+    pending = confirmId;
+    modal.classList.add('show');
+  }
+  document.getElementById('modal-cancel').onclick = function(){ modal.classList.remove('show'); pending = null; };
+  document.getElementById('modal-ok').onclick = function(){
+    if (!pending) return;
+    api('/api/apply', {method:'POST', body:{confirm_id: pending}}).then(function(r){
+      document.getElementById('modal-plan').textContent = JSON.stringify(r, null, 2);
+      pending = null;
+      refreshAll();
+    }).catch(function(e){ document.getElementById('modal-plan').textContent = '执行失败：' + e.message; });
+  };
+  function preview(action, params){
+    if (readonly) return;
+    api('/api/preview', {method:'POST', body:{action: action, params: params || {}}}).then(function(r){
+      openModal(r.title || action, JSON.stringify(r, null, 2), r.confirm_id);
+    }).catch(function(e){ alert(e.message); });
+  }
+  document.querySelectorAll('[data-action]').forEach(function(btn){
+    btn.addEventListener('click', function(){ preview(btn.getAttribute('data-action')); });
+  });
+  function fillList(id, rows, render){
+    var box = document.getElementById(id);
+    if (!box) return;
+    box.textContent = '';
+    (rows || []).forEach(function(row){ box.appendChild(render(row)); });
+  }
+  function refreshAll(){
+    api('/api/doctor').then(function(d){
+      document.getElementById('score').textContent = d.score == null ? '?' : d.score;
+      document.getElementById('score').className = 'score ' + (d.level || 'yellow');
+      document.getElementById('conclusion').textContent = d.conclusion || '';
+      fillList('checks', d.checks, function(ch){
+        var li = el('li');
+        li.appendChild(el('strong', null, ch.name || ''));
+        li.appendChild(document.createTextNode('：' + (ch.detail || '')));
+        if (ch.fix_cmd) li.appendChild(el('code', null, ch.fix_cmd));
+        if (!readonly && ch.web_action){
+          var b = el('button', 'btn', '预览并修复');
+          b.onclick = function(){ preview(ch.web_action); };
+          li.appendChild(b);
+        }
+        return li;
+      });
+    }).catch(function(){});
+    api('/api/clean').then(function(d){
+      document.getElementById('clean-sum').textContent = '预计可回收 ' + (d.reclaimable_human || '');
+      fillList('clean-plan', d.plan, function(p){ var div = el('div', 'row'); div.appendChild(el('span', null, (p.label||'') + ' ' + (p.path||''))); return div; });
+    }).catch(function(){});
+    api('/api/update').then(function(d){
+      var c = d.check || {};
+      document.getElementById('update-sum').textContent =
+        '待更新 ' + (c.pending_updates == null ? '?' : c.pending_updates) +
+        '，安全更新 ' + (c.security_updates == null ? '?' : c.security_updates) +
+        '，重启 ' + ((c.reboot && c.reboot.required) ? '需要' : '不需要');
+    }).catch(function(){});
+    api('/api/optimize').then(function(d){
+      fillList('optimize-items', (d.report && d.report.items) || [], function(it){
+        var div = el('div', 'row');
+        div.appendChild(el('span', null, (it.name||'') + ' 现=' + (it.current==null?'?':it.current) + ' 目标=' + (it.recommended||'-')));
+        return div;
+      });
+    }).catch(function(){});
+    api('/api/startup').then(function(d){
+      document.getElementById('startup-note').textContent = (d.report && d.report.note) || '';
+      fillList('startup-units', (d.report && d.report.units) || [], function(u){
+        var div = el('div', 'row');
+        div.appendChild(el('span', null, u.unit + ' · ' + u.advice));
+        if (!readonly && u.class !== 'protected'){
+          var b = el('button', 'btn ghost', '预览禁用');
+          b.onclick = function(){ preview('startup_disable', {unit: u.unit}); };
+          div.appendChild(b);
+        }
+        return div;
+      });
+    }).catch(function(){});
+    api('/api/fleet').then(function(d){
+      fillList('fleet-hosts', d.hosts || [], function(h){
+        var div = el('div', 'row');
+        div.appendChild(el('span', null, (h.name||'') + ' ' + (h.host||'')));
+        return div;
+      });
+    }).catch(function(){});
+    api('/api/logins').then(function(d){
+      document.getElementById('login-sum').textContent =
+        '成功 IP ' + ((d.success_ips||[]).join(', ') || '无') +
+        '；暴破 ' + ((d.bruteforce||[]).map(function(x){return x.ip+'×'+x.count;}).join(', ') || '无');
+    }).catch(function(){});
+    api('/api/audit-log').then(function(d){
+      fillList('audit-log', d.items || [], function(it){
+        var div = el('div', 'row');
+        div.appendChild(el('span', null, (it.time||'') + ' ' + (it.action||'') + ' ' + (it.mode||'') + ' ' + (it.ok?'成功':'失败') + ' ' + (it.summary||'')));
+        return div;
+      });
+    }).catch(function(){});
+  }
+  var refreshBtn = document.getElementById('refresh');
+  if (refreshBtn) refreshBtn.onclick = function(){
+    api('/api/doctor?refresh=1').then(refreshAll).catch(refreshAll);
+  };
+  var fleetBtn = document.getElementById('fleet-refresh');
+  if (fleetBtn) fleetBtn.onclick = function(){ preview('fleet_check'); };
+  refreshAll();
 })();
 """
 
 
-def _web_render_home(doc, mon, ports):
-    """服务端渲染首页（数据全部 html.escape）；JS 只负责点刷新时更新。"""
+def _web_render_home(doc, mon, ports, session=None):
+    """服务端渲染首页。数据全部 html.escape；操作按钮由前端按 readonly 决定。"""
+    session = session or {}
     esc = lambda v: html.escape("" if v is None else str(v), quote=True)  # noqa: E731
     level = doc.get("level") if doc.get("level") in ("green", "yellow", "red") else "yellow"
-    counts = doc.get("counts") or {}
-
     checks_html = []
     for ch in doc.get("checks") or []:
-        lv = ch.get("level") if ch.get("level") in ("green", "yellow", "red") else "yellow"
-        fix = f"<code>{esc(ch['fix_cmd'])}</code>" if ch.get("fix_cmd") else ""
+        action = _web_safe_actions_for_check(ch)
+        ch = dict(ch)
+        if action:
+            ch["web_action"] = action
+        fix = f"<code>{esc(ch.get('fix_cmd'))}</code>" if ch.get("fix_cmd") else ""
         checks_html.append(
-            f'<li><span class="dot {lv}"></span><strong>{esc(ch.get("name"))}</strong>'
-            f'：{esc(ch.get("detail"))}{fix}</li>')
-
+            f'<li><strong>{esc(ch.get("name"))}</strong>：{esc(ch.get("detail"))}{fix}</li>')
     mem = mon.get("memory") or {}
     mem_pct = _web_pct(mem.get("used_percent"))
-    mem_level = _web_bar_level(mem_pct, 85, 95)
-    mem_text = (f"已用 {mem_pct if mem_pct is not None else '未知'}"
-                f"{'%' if mem_pct is not None else ''}，可用 "
-                f"{_web_human(mem.get('available'))} / {_web_human(mem.get('total'))}")
-
-    disks_html = []
-    for dk in mon.get("disks") or []:
-        dp = _web_pct(dk.get("used_percent"))
-        disks_html.append(
-            f'<div class="row"><div>{esc(dk.get("mount"))}  已用 '
-            f'{dp if dp is not None else "未知"}{"%" if dp is not None else ""}</div>'
-            f'<div class="bar"><i class="{_web_bar_level(dp, 80, 90)}" '
-            f'style="width:{dp or 0}%"></i></div>'
-            f'<div class="meta">剩余 {_web_human(dk.get("free"))} / '
-            f'共 {_web_human(dk.get("total"))}</div></div>')
-    if not disks_html:
-        disks_html.append('<div class="row">未读到磁盘信息</div>')
-
-    if ports:
-        ports_html = "".join(
-            f"<tr><td>{esc(p.get('port'))}</td><td>{esc(p.get('proto'))}</td>"
-            f"<td>{esc(p.get('process') or '—')}</td></tr>" for p in ports)
-    else:
-        ports_html = '<tr><td colspan="3">无监听端口（或无权限读取）</td></tr>'
-
-    load = mon.get("load") or {}
-    sub = " · ".join(x for x in (
-        esc(mon.get("host")), esc(mon.get("os")),
-        f"内核 {esc(mon.get('kernel'))}" if mon.get("kernel") else "",
-        f"负载 {esc(load.get('load1'))}/{esc(load.get('load5'))}/"
-        f"{esc(load.get('load15'))}" if load.get("load1") is not None else "",
-    ) if x)
-
+    readonly = "1" if session.get("readonly") else "0"
+    root_banner = ""
+    if not session.get("readonly") and not session.get("is_root"):
+        root_banner = ('<div class="banner">当前不是 root。页面可以预览计划，'
+                       "真正执行写操作请用 sudo tuxmend web 重新打开面板。</div>")
+    readonly_banner = ('<div class="banner">当前是 --readonly 只读模式，不会执行任何写操作。</div>'
+                       if session.get("readonly") else "")
+    csrf = esc(session.get("csrf") or "")
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>tuxmend 只读面板</title>
+<meta name="tuxmend-csrf" content="{csrf}">
+<title>tuxmend 安全操作面板</title>
 <style>{_WEB_CSS}</style>
 </head>
-<body>
+<body data-readonly="{readonly}">
 <div class="wrap">
-<h1>tuxmend 只读面板</h1>
-<div class="sub">{sub} · 体检时间 <span id="updated">{esc(doc.get("time"))}</span></div>
-<div class="grid">
-<section class="card">
-<h2>一键体检</h2>
-<div><span id="score" class="score {level}">{esc(doc.get("score", "?"))}</span><small>/100</small><span id="grade">{esc(" " + doc["grade"] + " 级") if doc.get("grade") else ""}</span></div>
-<div id="conclusion" class="conclusion">{esc(doc.get("conclusion"))}</div>
-<div id="counts" class="counts">绿 {esc(counts.get("green", 0))} · 黄 {esc(counts.get("yellow", 0))} · 红 {esc(counts.get("red", 0))}</div>
-<p><button id="refresh" type="button">刷新</button><span id="status"></span></p>
-</section>
-<section class="card">
-<h2>内存</h2>
-<div class="row"><div id="mem-text">{esc(mem_text)}</div>
-<div class="bar"><i id="mem-bar" class="{mem_level}" style="width:{mem_pct or 0}%"></i></div></div>
-<h2 style="margin-top:18px">磁盘</h2>
-<div id="disks">{''.join(disks_html)}</div>
-</section>
-<section class="card">
-<h2>监听端口</h2>
-<table><thead><tr><th>端口</th><th>协议</th><th>进程</th></tr></thead>
-<tbody id="ports-body">{ports_html}</tbody></table>
-</section>
-<section class="card">
-<h2>体检明细</h2>
+<h1>tuxmend 安全操作面板</h1>
+<div class="sub">{esc(mon.get("host"))} · {esc(mon.get("os"))} · 默认只监听本机，写操作需两步确认</div>
+{readonly_banner}{root_banner}
+<div class="tabs">
+<button data-tab="doctor" type="button">体检</button>
+<button class="ghost" data-tab="clean" type="button">清理</button>
+<button class="ghost" data-tab="update" type="button">补丁</button>
+<button class="ghost" data-tab="optimize" type="button">优化</button>
+<button class="ghost" data-tab="startup" type="button">自启</button>
+<button class="ghost" data-tab="fleet" type="button">多机</button>
+<button class="ghost" data-tab="logins" type="button">登录</button>
+<button class="ghost" data-tab="audit" type="button">审计</button>
+</div>
+<section class="card" data-panel="doctor">
+<div><span id="score" class="score {level}">{esc(doc.get("score", "?"))}</span><small>/100</small></div>
+<div id="conclusion">{esc(doc.get("conclusion"))}</div>
+<p><button class="btn" id="refresh" type="button">刷新体检</button></p>
 <ul class="checks" id="checks">{''.join(checks_html)}</ul>
 </section>
+<section class="card hidden" data-panel="clean">
+<h2>清理中心</h2>
+<p id="clean-sum" class="muted"></p>
+<div id="clean-plan"></div>
+<p class="ops"><button class="btn" data-action="clean" type="button">预览并清理</button></p>
+</section>
+<section class="card hidden" data-panel="update">
+<h2>安全补丁</h2>
+<p id="update-sum" class="muted"></p>
+<p class="ops"><button class="btn" data-action="update" type="button">预览并安装安全更新</button></p>
+</section>
+<section class="card hidden" data-panel="optimize">
+<h2>系统优化</h2>
+<div id="optimize-items"></div>
+<p class="ops"><button class="btn" data-action="optimize" type="button">预览并应用</button>
+<button class="btn ghost" data-action="optimize_restore" type="button">预览并还原</button></p>
+</section>
+<section class="card hidden" data-panel="startup">
+<h2>开机自启</h2>
+<p id="startup-note" class="muted"></p>
+<div id="startup-units"></div>
+</section>
+<section class="card hidden" data-panel="fleet">
+<h2>多机巡检</h2>
+<div id="fleet-hosts"></div>
+<p class="ops"><button class="btn" id="fleet-refresh" type="button">预览并刷新巡检</button></p>
+</section>
+<section class="card hidden" data-panel="logins">
+<h2>登录与暴破</h2>
+<p id="login-sum" class="muted"></p>
+<p class="muted">SSH 密码登录关闭、防火墙重置不会在网页里一键执行，请按体检里的命令手动确认。</p>
+</section>
+<section class="card hidden" data-panel="audit">
+<h2>最近操作</h2>
+<div id="audit-log"></div>
+</section>
+<p class="muted">内存已用 {esc(mem_pct if mem_pct is not None else "未知")}%。SSH 加固和防火墙重置只提供可复制命令，避免锁死。</p>
 </div>
-<footer>本面板只读：仅展示体检、监控、端口与巡检结果，不执行任何修复、
-不修改系统配置，也没有可调用的写接口。明细里的命令只是手动修复参考，
-请在终端逐条确认后再自行执行。体检结果缓存 60 秒，刷新不会重复跑重检查。</footer>
-</div>
+<div id="modal"><div class="dialog">
+<h2 id="modal-title">确认计划</h2>
+<pre id="modal-plan"></pre>
+<p><button class="btn" id="modal-ok" type="button">确认执行</button>
+<button class="btn ghost" id="modal-cancel" type="button">取消</button></p>
+</div></div>
 <script>{_WEB_JS}</script>
 </body>
 </html>
@@ -2949,7 +3876,7 @@ class _TuxmendHTTPServer(http.server.ThreadingHTTPServer):
     request_queue_size = 32
 
     def __init__(self, server_address, handler_class):
-        if ":" in str(server_address[0]):  # IPv6 地址（含 ::1 / ::）
+        if ":" in str(server_address[0]):
             self.address_family = socket.AF_INET6
         super().__init__(server_address, handler_class)
 
@@ -2960,10 +3887,9 @@ class _TuxmendWebHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 30
 
-    def log_message(self, format, *args):  # noqa: A002 关日志，防 ?token= 落盘
+    def log_message(self, format, *args):  # noqa: A002
         pass
 
-    # ---- 响应工具：所有响应都带 CSP / nosniff 等安全头 ----
     def _send(self, status, body, content_type, extra_headers=None, head_only=False):
         if isinstance(body, str):
             body = body.encode("utf-8")
@@ -2983,7 +3909,7 @@ class _TuxmendWebHandler(http.server.BaseHTTPRequestHandler):
             if body and not head_only:
                 self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
-            pass  # 客户端已断开，不刷屏
+            pass
 
     def _send_json(self, status, data, extra_headers=None, head_only=False):
         body = json.dumps(data, ensure_ascii=False, default=str)
@@ -2993,57 +3919,204 @@ class _TuxmendWebHandler(http.server.BaseHTTPRequestHandler):
     def _authorized(self, query):
         expected = getattr(self.server, "tuxmend_token", None)
         if not expected:
-            return True  # loopback 且未设 token
+            return False
         provided = self.headers.get("X-Tuxmend-Token")
         if provided is None:
             values = urllib.parse.parse_qs(query).get("token") or [None]
             provided = values[0]
-        if not provided:
+        if not provided or not isinstance(provided, str):
             return False
-        return secrets.compare_digest(provided.encode("utf-8"),
-                                      expected.encode("utf-8"))
+        try:
+            return secrets.compare_digest(provided.encode("utf-8"),
+                                          expected.encode("utf-8"))
+        except (TypeError, ValueError):
+            return False
+
+    def _host_ok(self):
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not host:
+            return False
+        hostname = host
+        if hostname.startswith("["):
+            hostname = hostname.split("]")[0].strip("[]")
+        elif hostname.count(":") == 1:
+            hostname = hostname.rsplit(":", 1)[0]
+        bind = str(self.server.server_address[0] or "").strip().lower().strip("[]")
+        allowed = {bind, "127.0.0.1", "localhost", "::1"}
+        if bind in ("0.0.0.0", "::", ""):
+            return True
+        return hostname in allowed or _web_is_loopback(hostname)
+
+    def _origin_ok(self):
+        origin = self.headers.get("Origin") or self.headers.get("Referer")
+        if not origin:
+            return False
+        parsed = urllib.parse.urlsplit(origin)
+        host = (self.headers.get("Host") or "").strip().lower()
+        target = (parsed.netloc or "").strip().lower()
+        return parsed.scheme in ("http", "https") and target == host
+
+    def _csrf_ok(self):
+        expected = getattr(self.server, "tuxmend_csrf", None) or ""
+        provided = self.headers.get("X-Tuxmend-CSRF") or ""
+        if not expected or not provided:
+            return False
+        try:
+            return secrets.compare_digest(provided.encode("utf-8"),
+                                          expected.encode("utf-8"))
+        except (TypeError, ValueError):
+            return False
+
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > _WEB_MAX_BODY:
+            raise ValueError("请求体过大或为空")
+        raw = self.rfile.read(length)
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        return data
+
+    def _session(self):
+        return {
+            "readonly": bool(getattr(self.server, "tuxmend_readonly", False)),
+            "is_root": os.geteuid() == 0,
+            "csrf": getattr(self.server, "tuxmend_csrf", ""),
+        }
 
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
         if not self._authorized(parsed.query):
-            self._send_json(401, {
-                "error": "unauthorized",
-                "detail": "需要 token：请求头 X-Tuxmend-Token 或地址后加 ?token=...",
-            })
+            self._send_json(401, {"error": "unauthorized",
+                                  "detail": "需要 token：请求头 X-Tuxmend-Token 或地址后加 ?token=..."})
+            return
+        if not self._host_ok():
+            self._send_json(403, {"error": "forbidden", "detail": "Host 校验失败"})
             return
         try:
-            if parsed.path == "/":
+            path = parsed.path
+            query = urllib.parse.parse_qs(parsed.query)
+            if path == "/":
                 doc = _web_doctor_cached(self.server)
-                mon = monitor()  # noqa: F821 主文件函数
-                ports = mon.get("listening")
-                if ports is None:
-                    ports = listening_ports()  # noqa: F821
-                self._send(200, _web_render_home(doc, mon, ports),
+                for ch in doc.get("checks") or []:
+                    action = _web_safe_actions_for_check(ch)
+                    if action:
+                        ch["web_action"] = action
+                mon = monitor()
+                ports = mon.get("listening") or listening_ports()
+                self._send(200, _web_render_home(doc, mon, ports, self._session()),
                            "text/html; charset=utf-8")
-            elif parsed.path == "/api/doctor":
-                self._send_json(200, _web_doctor_cached(self.server))
-            elif parsed.path == "/api/monitor":
-                self._send_json(200, monitor())  # noqa: F821
-            elif parsed.path == "/api/ports":
-                ports = listening_ports()  # noqa: F821
+            elif path == "/api/session":
+                sess = self._session()
+                self._send_json(200, sess)
+            elif path == "/api/doctor":
+                refresh = (query.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+                doc = _web_doctor_cached(self.server, refresh=refresh)
+                for ch in doc.get("checks") or []:
+                    action = _web_safe_actions_for_check(ch)
+                    if action:
+                        ch["web_action"] = action
+                self._send_json(200, doc)
+            elif path == "/api/monitor":
+                self._send_json(200, monitor())
+            elif path == "/api/ports":
+                ports = listening_ports()
                 self._send_json(200, {"ports": ports, "count": len(ports)})
-            elif parsed.path == "/api/audit":
-                self._send_json(200, audit())  # noqa: F821
+            elif path == "/api/audit":
+                self._send_json(200, audit())
+            elif path == "/api/clean":
+                plan = do_clean(apply=False)
+                plan["reclaimable_human"] = human(plan.get("reclaimable_estimate") or 0)
+                self._send_json(200, plan)
+            elif path == "/api/update":
+                self._send_json(200, do_update(apply=False))
+            elif path == "/api/optimize":
+                self._send_json(200, do_optimize(apply=False))
+            elif path == "/api/startup":
+                self._send_json(200, do_startup("status"))
+            elif path == "/api/fleet":
+                self._send_json(200, {"hosts": fleet_list()})
+            elif path == "/api/logins":
+                self._send_json(200, logins_report())
+            elif path == "/api/audit-log":
+                self._send_json(200, {"items": read_audit_log()})
             else:
-                self._send_json(404, {"error": "not_found",
-                                      "routes": list(_WEB_ROUTES)})
-        except Exception as e:  # noqa: BLE001 面板不吐堆栈，错误类型+信息够定位
+                self._send_json(404, {"error": "not_found", "routes": list(_WEB_ROUTES)})
+        except Exception:  # noqa: BLE001
             self._send_json(500, {"error": "internal_error",
                                   "detail": "面板内部错误，请在终端跑 tuxmend doctor 看详情"})
 
+    def _reject_write(self):
+        if getattr(self.server, "tuxmend_readonly", False):
+            self._send_json(405, {"error": "method_not_allowed",
+                                  "detail": "当前是 --readonly 只读模式"},
+                            extra_headers={"Allow": "GET"})
+            return True
+        return False
+
+    def do_POST(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        if not self._authorized(parsed.query):
+            self._send_json(401, {"error": "unauthorized", "detail": "需要 token"})
+            return
+        if self._reject_write():
+            return
+        if not self._host_ok() or not self._origin_ok() or not self._csrf_ok():
+            self._send_json(403, {"error": "forbidden",
+                                  "detail": "写操作需要同源 Origin/Host 和 CSRF token"})
+            return
+        try:
+            body = self._read_json()
+            if parsed.path == "/api/preview":
+                action = body.get("action")
+                params = body.get("params") if isinstance(body.get("params"), dict) else {}
+                preview = _web_preview_action(action, params)
+                confirm_id = secrets.token_urlsafe(18)
+                ticket = {"action": action, "params": params,
+                          "expires": time.time() + _WEB_CONFIRM_TTL}
+                with self.server.tuxmend_confirm_lock:
+                    self.server.tuxmend_confirms[confirm_id] = ticket
+                preview["confirm_id"] = confirm_id
+                preview["needs_root"] = preview.get("needs_root") and os.geteuid() != 0
+                if preview.get("needs_root"):
+                    preview["root_hint"] = "当前不是 root，确认后也无法真正执行。请用 sudo tuxmend web"
+                append_audit_log(action, "preview", True, preview.get("title") or action)
+                self._send_json(200, preview)
+                return
+            if parsed.path == "/api/apply":
+                confirm_id = str(body.get("confirm_id") or "")
+                with self.server.tuxmend_confirm_lock:
+                    ticket = self.server.tuxmend_confirms.pop(confirm_id, None)
+                if not ticket or ticket["expires"] < time.time():
+                    self._send_json(400, {"error": "invalid_confirm",
+                                          "detail": "确认票无效或已过期，请重新预览"})
+                    return
+                action = ticket["action"]
+                if action != "fleet_check" and os.geteuid() != 0:
+                    append_audit_log(action, "apply", False, "非 root，拒绝执行")
+                    self._send_json(403, {"error": "need_root",
+                                          "detail": "写操作需要 root：请用 sudo tuxmend web 重新打开面板"})
+                    return
+                result = _web_apply_action(action, ticket.get("params") or {})
+                ok = not result.get("error") and result.get("applied", True) is not False
+                if action == "fleet_check":
+                    ok = True
+                append_audit_log(action, "apply", ok,
+                                 result.get("error") or result.get("hint") or "已执行")
+                self.server.tuxmend_doctor_cache = {"expires": 0.0, "data": None}
+                self._send_json(200, {"ok": ok, "action": action, "result": result})
+                return
+            self._send_json(404, {"error": "not_found"})
+        except ValueError as e:
+            self._send_json(400, {"error": "bad_request", "detail": str(e)})
+        except Exception:  # noqa: BLE001
+            self._send_json(500, {"error": "internal_error",
+                                  "detail": "面板内部错误，请在终端查看详情"})
+
     def _method_not_allowed(self, head_only=False):
         self._send_json(405, {"error": "method_not_allowed",
-                              "detail": "本面板只读，仅支持 GET"},
-                        extra_headers={"Allow": "GET"}, head_only=head_only)
-
-    # 只读面板：写方法一律 405，不落到默认 501
-    def do_POST(self):
-        self._method_not_allowed()
+                              "detail": "不支持该方法"},
+                        extra_headers={"Allow": "GET, POST"}, head_only=head_only)
 
     def do_PUT(self):
         self._method_not_allowed()
@@ -3061,28 +4134,17 @@ class _TuxmendWebHandler(http.server.BaseHTTPRequestHandler):
         self._method_not_allowed(head_only=True)
 
 
-def make_web_server(host, port, token=None):
-    """创建只读面板 server（未开始 serve，调用方 serve_forever()）。
-
-    host: 绑定地址，如 "127.0.0.1"（本机）/ "0.0.0.0"（局域网/公网）。
-    port: 0-65535，0 表示系统随机分配（实际端口看 server.server_address[1]）。
-    token: None 时 loopback 免鉴权、非 loopback 自动生成；
-           给了非空字符串则任何绑定都要验这个 token。
-    返回 server，附加属性：
-      server.tuxmend_token            实际生效 token（免鉴权时为 None）
-      server.tuxmend_token_generated  是否为自动生成
-    绑定失败抛 OSError（中文友好信息）；参数非法抛 ValueError。
-    """
+def make_web_server(host, port, token=None, readonly=False):
     if not isinstance(port, int) or isinstance(port, bool) or not 0 <= port <= 65535:
         raise ValueError(f"端口必须是 0-65535 的整数，收到：{port!r}")
     if token is not None and not isinstance(token, str):
         raise ValueError("token 必须是字符串或 None")
     host = "" if host is None else str(host)
-    token = token or None  # 空字符串按未给处理，绝不因此裸奔
+    token = token or None
     generated = False
-    if token is None and not _web_is_loopback(host):
-        token = secrets.token_urlsafe(32)
-        generated = True
+    token_path = None
+    if token is None:
+        token, generated, token_path = load_or_create_web_token()
     try:
         server = _TuxmendHTTPServer((host, port), _TuxmendWebHandler)
     except OSError as e:
@@ -3093,20 +4155,27 @@ def make_web_server(host, port, token=None):
         ) from e
     server.tuxmend_token = token
     server.tuxmend_token_generated = generated
+    server.tuxmend_token_path = token_path
+    server.tuxmend_readonly = bool(readonly)
+    server.tuxmend_csrf = secrets.token_urlsafe(24)
     server.tuxmend_doctor_cache = {"expires": 0.0, "data": None}
     server.tuxmend_doctor_lock = threading.Lock()
+    server.tuxmend_confirms = {}
+    server.tuxmend_confirm_lock = threading.Lock()
     return server
 
 
-def do_web(host, port, token=None):
-    """启动只读面板并阻塞运行，Ctrl-C 停止。返回退出码 0/1。
-
-    非 loopback 未给 token 时自动生成，并把带 ?token= 的完整地址打印出来
-    （只打这一次，关掉终端就看不到，记得保存；别把带 token 的链接外发）。
-    用户自备 token 时不回显 token 本身。绑定失败打印友好报错并返回 1。
-    """
+def do_web(host, port, token=None, readonly=False, show_token=False):
+    if show_token:
+        value, info = show_web_token()
+        if not value:
+            print(info, file=sys.stderr)
+            return 1
+        print(value)
+        print(f"（来自 {info}，权限应为 0600；不要外发）")
+        return 0
     try:
-        server = make_web_server(host, port, token)
+        server = make_web_server(host, port, token, readonly=readonly)
     except (OSError, ValueError) as e:
         print(f"启动失败：{e}", file=sys.stderr)
         return 1
@@ -3114,15 +4183,13 @@ def do_web(host, port, token=None):
     display_host = str(host or "0.0.0.0")
     url_host = f"[{display_host}]" if ":" in display_host else display_host
     url = f"http://{url_host}:{actual_port}/"
-    if server.tuxmend_token_generated:
-        print(f"已绑定非本机地址，自动生成 token。打开："
-              f"{url}?token={urllib.parse.quote(server.tuxmend_token)}")
-        print("（token 只显示这一次；带 token 的链接等同密码，不要外发）")
-    elif server.tuxmend_token:
-        print(f"面板地址：{url}（需 token：请求头 X-Tuxmend-Token 或 ?token=<你的 token>）")
-    else:
-        print(f"面板地址：{url}（仅本机可访问，免 token）")
-    print("只读面板，不执行修复。Ctrl-C 停止。")
+    shown = urllib.parse.quote(server.tuxmend_token)
+    print(f"面板地址：{url}?token={shown}")
+    if server.tuxmend_token_path:
+        print(f"token 文件：{server.tuxmend_token_path}（0600，可用 tuxmend web --show-token 再看）")
+    print("只读模式，不执行写操作。" if readonly else
+          "写操作需两步确认。非 root 只能预览，执行请用 sudo tuxmend web。")
+    print("Ctrl-C 停止。")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -3130,7 +4197,6 @@ def do_web(host, port, token=None):
     finally:
         server.server_close()
     return 0
-
 
 # ================= optimize / service / uninstall =================
 # optimize 只动可逆项，改前把原值记进 state，uninstall 时还原；
@@ -3183,10 +4249,8 @@ def _state_save(state, state_dir=None):
         os.chmod(d, 0o700)
     except OSError:
         pass
-    tmp = d / ".state.json.tmp"
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2))
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, d / "state.json")
+    _atomic_write(d / "state.json", json.dumps(state, ensure_ascii=False, indent=2),
+                  mode=0o600)
 
 
 def optimize_report():
@@ -3289,6 +4353,9 @@ def do_optimize(apply=False, sysctl_file=None, state_dir=None):
                 sysctl_todo["net.core.default_qdisc"] = "fq"
     if sysctl_todo:
         _target = Path(sysctl_file or SYSCTL_FILE)
+        if _target.is_symlink():
+            result["error"] = f"{_target} 是符号链接，拒绝覆盖；未做任何改动"
+            return result
         if _target.exists() and MANAGED_MARKER not in _target.read_text(errors="ignore"):
             result["error"] = (f"{_target} 已存在且不是 tuxmend 管理的，拒绝覆盖；"
                                "未做任何改动，请先人工确认该文件")
@@ -3328,9 +4395,7 @@ def do_optimize(apply=False, sysctl_file=None, state_dir=None):
         lines += [f"{k} = {v}" for k, v in sorted(merged.items())]
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_name(target.name + ".tmp")
-            tmp.write_text("\n".join(lines) + "\n")
-            os.replace(tmp, target)
+            _atomic_write(target, "\n".join(lines) + "\n", mode=0o644)
         except OSError as e:
             result["error"] = f"写 {target} 失败：{e}"
             return result
@@ -3455,7 +4520,7 @@ def _unit_contents(command=None):
     return {
         "tuxmend-web.service": (
             f"{MANAGED_MARKER}\n[Unit]\n"
-            "Description=tuxmend 只读网页面板（仅本机）\n"
+            "Description=tuxmend 安全操作面板（仅本机）\n"
             "After=network.target\n\n[Service]\n"
             f"ExecStart={cmd} web --host 127.0.0.1 --port 8765\n"
             "Restart=on-failure\nRestartSec=5\n" + hardening +
@@ -3479,7 +4544,7 @@ def service_status(unit_dir=None):
     for name in UNIT_NAMES:
         p = unit_dir / name
         managed = False
-        if p.exists():
+        if p.exists() and not p.is_symlink():
             try:
                 managed = MANAGED_MARKER in p.read_text(errors="ignore")
             except OSError:
@@ -3521,6 +4586,9 @@ def do_service(action="status", apply=False, unit_dir=None, command=None):
             return result
         for name, text in contents.items():
             p = unit_dir / name
+            if p.is_symlink():
+                result["error"] = f"{p} 是符号链接，拒绝覆盖；请先人工确认"
+                return result
             if p.exists() and MANAGED_MARKER not in p.read_text(errors="ignore"):
                 result["error"] = f"{p} 已存在且不是 tuxmend 管理的，拒绝覆盖；请先人工确认"
                 return result
@@ -3528,10 +4596,7 @@ def do_service(action="status", apply=False, unit_dir=None, command=None):
         try:
             for name, text in contents.items():
                 p = unit_dir / name
-                tmp = p.with_name(p.name + ".tmp")
-                tmp.write_text(text)
-                os.chmod(tmp, 0o644)
-                os.replace(tmp, p)
+                _atomic_write(p, text, mode=0o644)
                 written.append(p)
         except OSError as e:
             result["error"] = f"写单元文件失败：{e}"
@@ -3702,7 +4767,7 @@ def uninstall_plan(keep_config=False, home=None, binary=None, unit_dir=None,
                     "（并把运行时值还原为改前原值）",
                     "exists": sysctl_file.exists(), "needs_root": True,
                     "kind": "sysctl", "ours": sysctl_ours})
-    entries.append({"path": str(state_dir), "label": "状态目录（原值记录等）",
+    entries.append({"path": str(state_dir), "label": "状态目录（原值记录、面板 token、审计日志等）",
                     "exists": state_dir.exists(), "needs_root": True,
                     "kind": "state"})
     entries.append({"path": str(log_file), "label": "日志文件",
@@ -3870,8 +4935,14 @@ def print_monitor(m):
         print(f"磁盘 {d['mount']}  已用 {d['used_percent']}%  剩余 {human(d['free'])}")
     ports = ", ".join(f"{p['port']}/{p['proto']}" + (f"({p['process']})" if p["process"] else "")
                       for p in m["listening"])
-    print(f"监听端口 {ports or '无'}")
-    print(f"失败服务 {', '.join(m['failed_services']) or '无'}")
+    if not which("ss"):
+        print("监听端口 查不到（缺少 ss，安装 iproute2 后重试）")
+    else:
+        print(f"监听端口 {ports or '无'}")
+    if m.get("failed_services_note"):
+        print(m["failed_services_note"])
+    else:
+        print(f"失败服务 {', '.join(m['failed_services']) or '无'}")
     print(f"SSH 24h 登录失败 {m['ssh_failed_logins_24h'] if m['ssh_failed_logins_24h'] is not None else '未知'}")
     if m["pending_updates"] is not None:
         print(f"待更新软件包 {m['pending_updates']} 个")
@@ -3898,7 +4969,10 @@ def main(argv=None):
                             ("dns", "检查/修复 DNS（默认只读）"),
                             ("disk", "磁盘体检（只读）"),
                             ("doctor", "一键体检红黄绿"),
-                            ("web", "只读网页面板"),
+                            ("logins", "登录来源与 SSH 暴破检测（只读）"),
+                            ("startup", "开机自启服务清单与禁用建议"),
+                            ("notify", "告警推送配置与测试"),
+                            ("web", "安全可控操作面板"),
                             ("ports", "端口巡检/扫描（只扫自己机器）"),
                             ("sg", "云安全组开端口引导"),
                             ("fleet", "多机巡检（SSH密钥）"),
@@ -3907,21 +4981,40 @@ def main(argv=None):
                             ("uninstall", "完整卸载（默认只出计划）")):
         p = sub.add_parser(name, help=help_text, allow_abbrev=False)
         p.add_argument("--json", action="store_true", help="JSON 输出")
-        if name in ("init", "clean", "update", "dns", "optimize", "service", "uninstall"):
+        if name in ("init", "clean", "update", "dns", "optimize", "service", "uninstall", "startup"):
             p.add_argument("--apply", action="store_true", help="真正执行（默认 dry-run）")
+        if name in ("doctor", "check"):
+            p.add_argument("--notify", action="store_true", help="发现红灯时按 notify 配置推送摘要")
         if name == "dns":
             p.add_argument("--servers", help="逗号分隔，如 223.5.5.5,119.29.29.29")
         if name == "web":
             p.add_argument("--host", default="127.0.0.1")
             p.add_argument("--port", type=int, default=8765)
             p.add_argument("--token", default=None)
+            p.add_argument("--readonly", action="store_true", help="退回纯只读模式")
+            p.add_argument("--show-token", action="store_true", help="显示已保存的面板 token")
+        if name == "startup":
+            p.add_argument("action", nargs="?", default="status",
+                           choices=("status", "list", "disable", "enable"))
+            p.add_argument("unit", nargs="?", default=None)
+        if name == "notify":
+            p.add_argument("action", nargs="?", default="show",
+                           choices=("show", "set", "test"))
+            p.add_argument("--webhook")
+            p.add_argument("--wecom-webhook")
+            p.add_argument("--telegram-token")
+            p.add_argument("--telegram-chat")
+            p.add_argument("--config", default=None)
+        if name == "optimize":
+            p.add_argument("--restore", action="store_true", help="还原 optimize 记录的原值")
         if name == "ports":
             p.add_argument("--scan", default=None, help="要扫描的主机（仅限自己机器）")
             p.add_argument("--ports", default=None, help="如 22,80,443,8000-8010")
             p.add_argument("--i-own-it", action="store_true", help="确认扫描目标是自己机器")
         if name == "sg":
             p.add_argument("--provider", default="generic", help="aliyun/tencent/huawei/aws/oracle")
-            p.add_argument("--port", type=int, required=True)
+            p.add_argument("--port", type=int, default=None,
+                           help="要放行的端口；不填则只打印通用安全组原则")
             p.add_argument("--proto", default="tcp")
             p.add_argument("--source", default=None, help="来源IP/CIDR，SSH建议填自己公网IP")
         if name == "fleet":
@@ -3956,6 +5049,11 @@ def main(argv=None):
             print_monitor(m)
             print()
             print_audit(a)
+        if getattr(args, "notify", False):
+            doc = doctor(monitor_data=m, audit_data=a)
+            sent = maybe_notify_doctor(doc, force=doc.get("level") == "red")
+            if sent and sent.get("error") and not args.json:
+                print("通知：" + sent["error"])
     elif args.cmd == "clean":
         r = do_clean(apply=args.apply)
         if args.json:
@@ -3965,16 +5063,23 @@ def main(argv=None):
                 print(f"{p['label']} {p['path']}  {human(p['size'])}")
             print(f"预计可回收约 {human(r['reclaimable_estimate'])}")
             print("将执行：" + "；".join(r["actions"]))
-            if not r["applied"]:
+            print(r["note"])
+            if r.get("error"):
+                print(r["error"])
+            elif not r["applied"]:
                 print("dry-run，未执行。确认后加 --apply（清理系统缓存需 sudo）")
             for res in r["results"]:
                 print(f"$ {res['cmd']}  exit={res['code']}")
+        if args.apply and (r.get("error") or not r.get("applied")):
+            return 1
     elif args.cmd == "update":
         r = do_update(apply=args.apply)
         if args.json:
             print(json.dumps(r, ensure_ascii=False, indent=2))
         else:
             print_update(r)
+        if args.apply and (r.get("refused") or not r.get("applied")):
+            return 1
     elif args.cmd == "dns":
         servers = ([s.strip() for s in args.servers.split(",") if s.strip()]
                    if getattr(args, "servers", None) else None)
@@ -3983,6 +5088,8 @@ def main(argv=None):
             print(json.dumps(r, ensure_ascii=False, indent=2))
         else:
             print_dns(r)
+        if args.apply and (r.get("refused") or not r.get("applied")):
+            return 1
     elif args.cmd == "disk":
         r = disk_report()
         if args.json:
@@ -3995,8 +5102,52 @@ def main(argv=None):
             print(json.dumps(r, ensure_ascii=False, indent=2))
         else:
             print_doctor(r)
+        if getattr(args, "notify", False):
+            sent = maybe_notify_doctor(r)
+            if sent and not args.json:
+                print("通知：" + (sent.get("error") or f"已发送 {sent.get('sent', 0)} 条"))
+    elif args.cmd == "logins":
+        r = logins_report()
+        if args.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+        else:
+            print_logins(r)
+    elif args.cmd == "startup":
+        r = do_startup(args.action, args.unit, apply=args.apply)
+        if args.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+        else:
+            print_startup(r)
+        return 1 if r.get("error") else 0
+    elif args.cmd == "notify":
+        try:
+            if args.action == "set":
+                cfg = notify_load(args.config)
+                if args.webhook:
+                    cfg["webhook"] = args.webhook
+                if args.wecom_webhook:
+                    cfg["wecom_webhook"] = args.wecom_webhook
+                if args.telegram_token:
+                    cfg["telegram_bot_token"] = args.telegram_token
+                if args.telegram_chat:
+                    cfg["telegram_chat_id"] = args.telegram_chat
+                path = notify_save(cfg, args.config)
+                print(f"已写入 {path}（权限 0600，密钥不会打印）")
+            elif args.action == "test":
+                r = notify_send("tuxmend notify test：这是一条测试消息", path=args.config)
+                print(json.dumps(r, ensure_ascii=False, indent=2) if args.json else
+                      (r.get("error") or f"测试推送完成，成功 {r.get('sent', 0)} 条"))
+                return 1 if r.get("error") else 0
+            else:
+                cfg = notify_redact(notify_load(args.config))
+                print(json.dumps(cfg, ensure_ascii=False, indent=2) if args.json else
+                      ("通知配置：" + (json.dumps(cfg, ensure_ascii=False) if cfg else "尚未配置")))
+        except ValueError as e:
+            print(e)
+            return 2
     elif args.cmd == "web":
-        return do_web(args.host, args.port, args.token)
+        return do_web(args.host, args.port, args.token,
+                      readonly=args.readonly, show_token=args.show_token)
     elif args.cmd == "ports":
         if args.scan and not args.i_own_it:
             print("扫描前请确认目标是自己机器，加 --i-own-it"); return 2
@@ -4007,6 +5158,23 @@ def main(argv=None):
         print(json.dumps(r, ensure_ascii=False, indent=2) if args.json else "", end="")
         if not args.json: print_ports(r)
     elif args.cmd == "sg":
+        if args.port is None:
+            overview = {
+                "note": "未指定 --port，只给通用原则。开具体端口：tuxmend sg --provider tencent --port 22",
+                "principles": [
+                    "SSH/数据库/Redis 等管理口不要对 0.0.0.0/0 全网放行",
+                    "一次只开一个端口，来源尽量写成自己的公网 IP/32",
+                    "安全组和系统防火墙是两道门，都要放行才通",
+                    "tuxmend 不登录云控制台、不代改规则",
+                ],
+            }
+            if args.json:
+                print(json.dumps(overview, ensure_ascii=False, indent=2))
+            else:
+                print(overview["note"])
+                for line in overview["principles"]:
+                    print(f"- {line}")
+            return 0
         try: r = sg_guide(args.provider, args.port, args.proto, args.source)
         except ValueError as e: print(e); return 2
         if args.json: print(json.dumps(r, ensure_ascii=False, indent=2))
@@ -4032,9 +5200,18 @@ def main(argv=None):
                 return 0 if r.get("failed",0)==0 else 1
         except ValueError as e: print(e); return 2
     elif args.cmd == "optimize":
-        r = do_optimize(apply=args.apply)
+        r = do_optimize_restore(apply=args.apply) if args.restore else do_optimize(apply=args.apply)
         if args.json:
             print(json.dumps(r, ensure_ascii=False, indent=2))
+        elif args.restore:
+            for line in r.get("plan") or []:
+                print(f"计划：{line}")
+            if r.get("error"):
+                print(r["error"])
+            elif r.get("hint"):
+                print(r["hint"])
+            for res in r.get("results") or []:
+                print(f"[{res['step']}] exit={res['code']} {res['output']}")
         else:
             print_optimize(r)
         return 1 if r.get("error") else 0
@@ -4065,6 +5242,8 @@ def main(argv=None):
                 print("dry-run，未执行。确认后：sudo tuxmend init --apply")
             for res in r.get("results", []):
                 print(f"[{res['step']}] exit={res['code']} {res['output']}")
+        if args.apply and (r.get("error") or not r.get("applied")):
+            return 1
     return 0
 
 
