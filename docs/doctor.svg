@@ -1,84 +1,107 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1420" viewBox="0 0 1280 1420" role="img" aria-label="tuxmend doctor v0.6.1 交互式逐项修复">
-  <rect width="1280" height="1420" fill="#181c22"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1680" viewBox="0 0 1280 1680" role="img" aria-label="tuxmend doctor v0.7.0 交互式逐项修复">
+  <defs>
+    <style>
+      .ui { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "WenQuanYi Micro Hei", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, "WenQuanYi Micro Hei Mono", monospace; }
+    </style>
+  </defs>
+
+  <rect width="1280" height="1680" fill="#181c22"/>
   <rect width="1280" height="64" fill="#262c36"/>
   <circle cx="36" cy="32" r="10" fill="#ff5f56"/>
   <circle cx="70" cy="32" r="10" fill="#ffbd2e"/>
   <circle cx="104" cy="32" r="10" fill="#27c93f"/>
-  <text x="140" y="40" font-size="20" fill="#c8d2dc" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">tuxmend doctor -i — 交互式逐项修复  ·  v0.6.1</text>
+  <text class="ui" x="140" y="40" font-size="20" fill="#c8d2dc" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">sudo tmd doctor -i — 交互式逐项修复  ·  v0.7.0</text>
 
-  <text x="36" y="104" font-size="20" fill="#8ce6a0" font-family="ui-monospace,Menlo,Consolas,monospace">$ sudo tuxmend doctor -i</text>
+  <text class="mono" x="36" y="104" font-size="20" fill="#8ce6a0" font-family="ui-monospace, SFMono-Regular, Menlo, 'WenQuanYi Micro Hei Mono', monospace">$ sudo tmd doctor -i</text>
+  <text class="ui" x="36" y="136" font-size="17" fill="#96b4d7" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">进入交互式逐项修复。不带参数的 tuxmend doctor 仍然只读。</text>
 
-  <text x="36" y="144" font-size="20" fill="#ffd278" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">综合健康分 25/100（D 级）  安全审计分 44/100</text>
-  <circle cx="44" cy="172" r="8" fill="#1a9e4b"/>
-  <text x="60" y="178" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">绿 6</text>
-  <circle cx="124" cy="172" r="8" fill="#f5b301"/>
-  <text x="140" y="178" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">黄 6</text>
-  <circle cx="204" cy="172" r="8" fill="#d92d20"/>
-  <text x="220" y="178" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">红 3</text>
-  <text x="280" y="178" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">待处理 9 项</text>
-  <text x="36" y="210" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">有 3 处红色问题，先处理「内存」：已用 97.3%，可用 213.8M/7.8G</text>
+  <text class="ui" x="36" y="176" font-size="20" fill="#ffd278" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">综合健康分 62/100（C 级）  安全审计分 58/100</text>
+  <circle cx="44" cy="204" r="8" fill="#1a9e4b"/>
+  <text class="ui" x="60" y="210" font-size="18" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">绿 11</text>
+  <circle cx="132" cy="204" r="8" fill="#f5b301"/>
+  <text class="ui" x="148" y="210" font-size="18" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">黄 6</text>
+  <circle cx="220" cy="204" r="8" fill="#d92d20"/>
+  <text class="ui" x="236" y="210" font-size="18" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">红 1</text>
+  <text class="ui" x="292" y="210" font-size="18" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">待处理 7 项</text>
+  <text class="ui" x="36" y="242" font-size="17" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">有 1 处红色问题，先处理「SSH 暴破」：24 小时失败 842 次。SSH 仍走默认端口 22，密码登录未关。</text>
 
-  <text x="36" y="250" font-size="18" fill="#96b4d7" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">待处理问题：</text>
+  <text class="ui" x="36" y="282" font-size="18" fill="#96b4d7" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">待处理问题：</text>
 
-  <circle cx="44" cy="278" r="8" fill="#d92d20"/>
-  <text x="64" y="284" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">1. [手动核对] [红] 内存：已用 97.3%，可用 213.8M/7.8G</text>
+  <circle cx="44" cy="310" r="8" fill="#f5b301"/>
+  <text class="ui" x="64" y="316" font-size="17" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">1. [仅引导·防锁死] [黄] SSH 安全：默认端口 22；密码登录仍开启</text>
+  <text class="mono" x="64" y="340" font-size="15" fill="#96b4d7" font-family="ui-monospace, SFMono-Regular, Menlo, 'WenQuanYi Micro Hei Mono', monospace">建议：sudo tmd ssh harden --port 2222 --disable-password --apply</text>
 
-  <circle cx="44" cy="314" r="8" fill="#d92d20"/>
-  <text x="64" y="320" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">2. [手动核对] [红] SSH 登录失败(24h)：1153 次</text>
+  <circle cx="44" cy="372" r="8" fill="#f5b301"/>
+  <text class="ui" x="64" y="378" font-size="17" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">2. [可交互修复] [黄] fail2ban：未安装，SSH 防爆破未启用</text>
 
-  <circle cx="44" cy="350" r="8" fill="#f5b301"/>
-  <text x="64" y="356" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">3. [可交互修复] [黄] 系统更新：197 个待更新，其中安全更新 163 个</text>
+  <circle cx="44" cy="408" r="8" fill="#f5b301"/>
+  <text class="ui" x="64" y="414" font-size="17" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">3. [可交互修复] [黄] 自动安全更新：未开启</text>
 
-  <circle cx="44" cy="386" r="8" fill="#f5b301"/>
-  <text x="64" y="392" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">4. [可交互修复] [黄] 时间同步：NTP 未同步（NTP=yes，时区 Asia/Shanghai）</text>
+  <circle cx="44" cy="444" r="8" fill="#f5b301"/>
+  <text class="ui" x="64" y="450" font-size="17" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">4. [可交互修复] [黄] 内核网络安全：SYN cookies / 源路由防护未达标</text>
 
-  <circle cx="44" cy="422" r="8" fill="#f5b301"/>
-  <text x="64" y="428" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">5. [仅引导·防锁死] [黄] SSH 安全：root 登录未禁用；密码登录未显式关闭</text>
+  <circle cx="44" cy="480" r="8" fill="#f5b301"/>
+  <text class="ui" x="64" y="486" font-size="17" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">5. [可交互修复] [黄] 系统优化：nofile 未达 1048576；BBR 未开启</text>
 
-  <circle cx="44" cy="458" r="8" fill="#f5b301"/>
-  <text x="64" y="464" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">6. [可交互修复] [黄] 其他安全巡检：fail2ban 未安装；自动安全更新未开启</text>
+  <circle cx="44" cy="516" r="8" fill="#d92d20"/>
+  <text class="ui" x="64" y="522" font-size="17" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">6. [手动核对] [红] SSH 暴破：203.0.113.18×842，198.51.100.27×311</text>
 
-  <circle cx="44" cy="494" r="8" fill="#d92d20"/>
-  <text x="64" y="500" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">7. [手动核对] [红] SSH 暴破：203.0.113.18×842，198.51.100.27×311</text>
+  <circle cx="44" cy="552" r="8" fill="#f5b301"/>
+  <text class="ui" x="64" y="558" font-size="17" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">7. [可交互修复] [黄] 时间同步：NTP 未同步（时区 Asia/Shanghai）</text>
 
-  <circle cx="44" cy="530" r="8" fill="#f5b301"/>
-  <text x="64" y="536" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">8. [手动核对] [黄] 登录来源：新出现的成功登录 IP：198.51.100.9</text>
+  <text class="ui" x="36" y="598" font-size="17" fill="#96b4d7" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">[输入编号 / r 重扫 / q 退出]</text>
+  <text class="mono" x="36" y="630" font-size="20" fill="#8ce6a0" font-family="ui-monospace, SFMono-Regular, Menlo, 'WenQuanYi Micro Hei Mono', monospace">&gt; 2</text>
 
-  <circle cx="44" cy="566" r="8" fill="#f5b301"/>
-  <text x="64" y="572" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">9. [可交互修复] [黄] 系统优化：2 项可做可逆优化</text>
+  <rect x="36" y="654" width="1208" height="268" rx="12" fill="#212833"/>
+  <text class="ui" x="56" y="690" font-size="18" fill="#ffd278" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">启用 Fail2ban SSH 防爆破</text>
+  <text class="ui" x="56" y="722" font-size="17" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">准备安装并启用 fail2ban，盯住当前 SSH 端口。</text>
+  <text class="ui" x="56" y="754" font-size="17" fill="#96b4d7" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">注意：不会改 SSH 端口或密码登录</text>
+  <text class="ui" x="56" y="790" font-size="18" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">确认执行？[y/N] y</text>
+  <text class="ui" x="56" y="826" font-size="18" fill="#8ce6a0" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">已执行：启用 Fail2ban SSH 防爆破</text>
+  <text class="ui" x="56" y="858" font-size="17" fill="#96b4d7" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">正在重新体检…</text>
+  <text class="ui" x="56" y="894" font-size="18" fill="#ffd278" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">综合健康分 62 → 78，安全审计分 58 → 72，已修复 1 项，剩余 6 项</text>
 
-  <text x="36" y="612" font-size="18" fill="#96b4d7" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">输入编号处理该项，s &lt;编号&gt; 跳过，r 重新体检，u 显示/恢复已跳过，q 退出。</text>
-  <text x="36" y="644" font-size="20" fill="#8ce6a0" font-family="ui-monospace,Menlo,Consolas,monospace">&gt; 3</text>
+  <text class="ui" x="36" y="962" font-size="18" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">综合健康分 78/100（C 级）  安全审计分 72/100</text>
+  <circle cx="44" cy="990" r="8" fill="#1a9e4b"/>
+  <text class="ui" x="60" y="996" font-size="18" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">绿 12</text>
+  <circle cx="132" cy="990" r="8" fill="#f5b301"/>
+  <text class="ui" x="148" y="996" font-size="18" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">黄 5</text>
+  <circle cx="220" cy="990" r="8" fill="#d92d20"/>
+  <text class="ui" x="236" y="996" font-size="18" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">红 1</text>
+  <text class="ui" x="292" y="996" font-size="18" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">待处理 6 项</text>
 
-  <rect x="36" y="668" width="1208" height="430" rx="12" fill="#212833"/>
-  <text x="56" y="704" font-size="18" fill="#ffd278" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">请选择更新方式：</text>
-  <text x="56" y="736" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">[1] 仅装安全更新（推荐）</text>
-  <text x="56" y="768" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">[2] 安装全部更新</text>
-  <text x="56" y="800" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">[0] 取消</text>
-  <text x="56" y="836" font-size="20" fill="#8ce6a0" font-family="ui-monospace,Menlo,Consolas,monospace">输入 1 / 2 / 0：1</text>
+  <circle cx="44" cy="1032" r="8" fill="#1a9e4b"/>
+  <text class="ui" x="64" y="1038" font-size="17" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">fail2ban：已启用，sshd 监狱在运行</text>
+  <circle cx="44" cy="1068" r="8" fill="#f5b301"/>
+  <text class="ui" x="64" y="1074" font-size="17" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">1. [仅引导·防锁死] [黄] SSH 安全：默认端口 22；密码登录仍开启</text>
+  <circle cx="44" cy="1104" r="8" fill="#f5b301"/>
+  <text class="ui" x="64" y="1110" font-size="17" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">2. [可交互修复] [黄] 自动安全更新：未开启</text>
+  <circle cx="44" cy="1140" r="8" fill="#f5b301"/>
+  <text class="ui" x="64" y="1146" font-size="17" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">3. [可交互修复] [黄] 内核网络安全：SYN cookies / 源路由防护未达标</text>
 
-  <text x="56" y="876" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">一键打安全补丁</text>
-  <text x="56" y="908" font-size="18" fill="#96b4d7" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">待更新 197 个，其中安全更新 163 个。只装安全补丁，不会自动重启机器。</text>
-  <text x="56" y="944" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">确认执行？[y/N] y</text>
-  <text x="56" y="980" font-size="18" fill="#8ce6a0" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">已执行：一键打安全补丁</text>
-  <text x="56" y="1012" font-size="18" fill="#96b4d7" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">正在重新体检…</text>
-  <text x="56" y="1052" font-size="20" fill="#ffd278" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">综合健康分 25 → 30，安全审计分 44 → 54，已修复 1 项，剩余 8 项</text>
+  <text class="ui" x="36" y="1186" font-size="17" fill="#96b4d7" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">[输入编号 / r 重扫 / q 退出]</text>
+  <text class="mono" x="36" y="1218" font-size="20" fill="#8ce6a0" font-family="ui-monospace, SFMono-Regular, Menlo, 'WenQuanYi Micro Hei Mono', monospace">&gt; 3</text>
 
-  <text x="36" y="1140" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">综合健康分 30/100（D 级）  安全审计分 54/100</text>
-  <circle cx="44" cy="1168" r="8" fill="#1a9e4b"/>
-  <text x="60" y="1174" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">绿 7</text>
-  <circle cx="124" cy="1168" r="8" fill="#f5b301"/>
-  <text x="140" y="1174" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">黄 5</text>
-  <circle cx="204" cy="1168" r="8" fill="#d92d20"/>
-  <text x="220" y="1174" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">红 3</text>
-  <text x="280" y="1174" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">待处理 8 项</text>
+  <rect x="36" y="1242" width="1208" height="232" rx="12" fill="#212833"/>
+  <text class="ui" x="56" y="1278" font-size="18" fill="#ffd278" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">内核网络防攻击</text>
+  <text class="ui" x="56" y="1310" font-size="17" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">准备写入可还原的内核网络防护 sysctl。</text>
+  <text class="ui" x="56" y="1342" font-size="17" fill="#96b4d7" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">注意：可用 security net --restore 还原</text>
+  <text class="ui" x="56" y="1378" font-size="18" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">确认执行？[y/N] y</text>
+  <text class="ui" x="56" y="1414" font-size="18" fill="#8ce6a0" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">已执行：内核网络防攻击</text>
+  <text class="ui" x="56" y="1446" font-size="18" fill="#ffd278" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">综合健康分 78 → 92，安全审计分 72 → 90，已修复 1 项，剩余 5 项</text>
 
-  <circle cx="44" cy="1210" r="8" fill="#1a9e4b"/>
-  <text x="64" y="1216" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">系统更新：0 个待更新</text>
-  <circle cx="44" cy="1246" r="8" fill="#f5b301"/>
-  <text x="64" y="1252" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">3. [可交互修复] [黄] 时间同步：NTP 未同步（重新编号后的下一项）</text>
-  <text x="36" y="1292" font-size="18" fill="#96b4d7" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">输入编号处理该项，s &lt;编号&gt; 跳过，r 重新体检，u 显示/恢复已跳过，q 退出。</text>
-  <text x="36" y="1324" font-size="20" fill="#8ce6a0" font-family="ui-monospace,Menlo,Consolas,monospace">&gt; s 1</text>
-  <text x="36" y="1364" font-size="18" fill="#e6ecf2" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">已跳过「内存」，本次会话不再列入待处理。剩下的项可以自己选改不改。</text>
+  <text class="ui" x="36" y="1514" font-size="18" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">综合健康分 92/100（A 级）  安全审计分 90/100</text>
+  <circle cx="44" cy="1542" r="8" fill="#1a9e4b"/>
+  <text class="ui" x="60" y="1548" font-size="18" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">绿 13</text>
+  <circle cx="132" cy="1542" r="8" fill="#f5b301"/>
+  <text class="ui" x="148" y="1548" font-size="18" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">黄 4</text>
+  <circle cx="220" cy="1542" r="8" fill="#d92d20"/>
+  <text class="ui" x="236" y="1548" font-size="18" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">红 1</text>
+  <text class="ui" x="292" y="1548" font-size="18" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">待处理 5 项</text>
+  <circle cx="44" cy="1584" r="8" fill="#1a9e4b"/>
+  <text class="ui" x="64" y="1590" font-size="17" fill="#e6ecf2" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">内核网络安全：已达标</text>
+  <text class="ui" x="36" y="1630" font-size="17" fill="#96b4d7" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif">[输入编号 / r 重扫 / q 退出]</text>
+  <text class="mono" x="36" y="1662" font-size="18" fill="#8ce6a0" font-family="ui-monospace, SFMono-Regular, Menlo, 'WenQuanYi Micro Hei Mono', monospace">&gt; _</text>
 </svg>

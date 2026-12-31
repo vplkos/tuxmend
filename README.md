@@ -36,13 +36,13 @@ tuxmend 是一个单文件 Python 3 工具，用来体检 Linux 服务器、给�
 
 **Web 操作面板**（`tuxmend web`）。默认两步确认：先预览 dry-run 计划，再确认执行。修完后分数和清单立刻刷新。需要纯只读时加 `--readonly`。
 
-![tuxmend 安全操作面板](docs/web-panel.svg)
+![tuxmend v0.7.0 安全防护操作面板](docs/web-panel.svg)
 
-**交互式终端体检**。不带参数的 `tuxmend doctor` 只读。`sudo tuxmend doctor -i` 或 `sudo tuxmend fix` 按编号处理剩余红黄项，可跳过，也可选择只装安全更新或全部更新。
+**交互式终端体检**。不带参数的 `tuxmend doctor` 只读。`sudo tuxmend doctor -i`、`sudo tmd doctor -i` 或 `sudo tuxmend fix` 按编号处理剩余红黄项，可跳过，修完立刻刷新分数。
 
-![tuxmend doctor 交互式逐项修复](docs/doctor.svg)
+![tuxmend doctor v0.7.0 交互式逐项修复](docs/doctor.svg)
 
-示例主机内存耗尽、安全更新积压、SSH 仍允许密码登录，并出现暴破来源。tuxmend 把这些检查结果列出来，由你逐项决定是否处理。
+示例主机仍走默认 SSH 端口 22、密码登录未关，Fail2ban / 自动安全更新 / 内核网络防护未达标，nofile 与 BBR 也未开启。tuxmend 把这些检查结果列出来，由你逐项决定是否处理。
 
 ## 快速开始
 

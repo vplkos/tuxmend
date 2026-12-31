@@ -36,13 +36,13 @@ tuxmend is a single-file Python 3 tool for inspecting a Linux server, naming the
 
 **Web operations panel** (`tuxmend web`). Two-step confirmation is the default: preview the dry-run plan, then confirm. After a successful fix the scores and checklist refresh immediately. Pass `--readonly` for a view-only mode. The live tabs are labeled in Chinese.
 
-![tuxmend operations panel](docs/web-panel.svg)
+![tuxmend v0.7.0 security operations panel](docs/web-panel.svg)
 
-**Interactive terminal checkup.** Plain `tuxmend doctor` stays read-only. `sudo tuxmend doctor -i` or `sudo tuxmend fix` lets you pick remaining items, skip some, and choose security-only or full updates.
+**Interactive terminal checkup.** Plain `tuxmend doctor` stays read-only. `sudo tuxmend doctor -i`, `sudo tmd doctor -i`, or `sudo tuxmend fix` lets you pick remaining items, skip some, and refresh the live score after each safe fix.
 
-![tuxmend doctor interactive fix](docs/doctor.svg)
+![tuxmend doctor v0.7.0 interactive fix](docs/doctor.svg)
 
-The example host has exhausted memory, a backlog of security updates, SSH password login still enabled, and brute-force sources. tuxmend lists those findings and leaves the decision on each item to you.
+The example host still uses default SSH port 22 with password login enabled. Fail2ban, automatic security updates, kernel network protection, nofile, and BBR are not yet in the recommended state. tuxmend lists those findings and leaves the decision on each item to you.
 
 ## Quick Start
 
