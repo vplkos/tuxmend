@@ -1,40 +1,40 @@
-# tuxmend — a practical safety toolkit for Linux servers
+<div align="center">
+  <img src="docs/logo.svg" width="76" height="76" alt="tuxmend logo" />
+  <h1>tuxmend</h1>
+  <p>Zero-dependency health check, interactive repair, and local control panel for Linux servers.</p>
+  <p>
+    <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white" alt="Python 3" /></a>
+    <a href="#security-design"><img src="https://img.shields.io/badge/dependencies-stdlib%20only-2ea44f" alt="Zero Dependencies" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" /></a>
+    <a href="#supported-platforms"><img src="https://img.shields.io/badge/distros-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Arch-orange" alt="Distros" /></a>
+    <a href="https://github.com/vplkos/tuxmend"><img src="https://img.shields.io/badge/version-v0.6.1-informational" alt="v0.6.1" /></a>
+  </p>
+  <p><a href="README.md">Simplified Chinese</a> · English</p>
+  <p>
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="#core-capabilities">Core Capabilities</a> ·
+    <a href="#visual-showcase">Visual Showcase</a> ·
+    <a href="#command-reference">Command Reference</a> ·
+    <a href="#security-design">Security Design</a> ·
+    <a href="#faq">FAQ</a>
+  </p>
+</div>
 
-[简体中文](README.md) | English
+tuxmend is a single-file Python 3 tool for inspecting a Linux server, naming the next command to run, and applying repairs after confirmation. Bootstrap, security updates, DNS, disks, ports, a local operations panel, and multi-host checks live in one script. The command-line interface and web panel currently display Chinese labels.
 
-[![Python 3](https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-2ea44f)](#security-principles)
-[![MIT License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Distros](https://img.shields.io/badge/distros-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Arch-orange)](#supported-platforms)
-[![v0.6.1](https://img.shields.io/badge/version-v0.6.1-informational)](https://github.com/vplkos/tuxmend)
+## Core Capabilities
 
-You just got a VPS, and the next step is a pile of half-remembered commands. Start with `tuxmend doctor`. It shows what is actually wrong, then tells you what to run next.
+| Capability | What it does |
+|---|---|
+| Single file, no packages | Uses only the Python 3 standard library. Copy `linux_guardian.py` and run it. After install, the command is `tuxmend`. |
+| Dry-run and two-step confirmation | Commands that change the system print a plan unless you pass `--apply`. The web panel previews first, then asks you to confirm. |
+| Interactive terminal repair | `sudo tuxmend doctor -i` or `sudo tuxmend fix` walks remaining findings one by one. You can skip items. Each successful change refreshes the live score. |
+| Five-category web panel | `tuxmend web` binds to `127.0.0.1:8765` by default and groups work into Overview, Maintenance, Performance, Security, and Ops. |
+| Lockout guards | SSH password login is never disabled automatically. Host firewalls are enabled only after the detected SSH ports are allowed. If those ports cannot be confirmed, the firewall step is refused. |
 
-tuxmend is a single Python 3 script with no third-party packages. Use it to inspect a new box, review updates, DNS, disks, and listening ports, open a local operations panel with two-step confirmation, or check several machines you already own over SSH. The command-line interface itself is in Chinese.
+## Visual Showcase
 
-## Quick Start
-
-On a fresh machine you can be looking at a health report in about a minute. Start with a read-only check:
-
-```bash
-git clone https://github.com/vplkos/tuxmend.git
-cd tuxmend
-python3 linux_guardian.py doctor
-```
-
-To install the `tuxmend` command:
-
-```bash
-sudo install -m 755 linux_guardian.py /usr/local/bin/tuxmend
-tuxmend doctor
-tuxmend --version
-```
-
-`doctor` does not change the system. After you read the findings, run `sudo tuxmend doctor -i` (or `sudo tuxmend fix`) to fix items one by one. Each successful change immediately refreshes the live score, and you can skip whatever you do not want to touch.
-
-## What it looks like
-
-**Web operations panel** (`tuxmend web`). The panel organizes a server into five categories: Overview, Maintenance, Performance, Security, and Ops. The tabs themselves are labeled in Chinese. Two-step confirmation is the default: preview the dry-run plan, then confirm. After a successful fix the scores and checklist refresh immediately. Pass `--readonly` for a view-only mode.
+**Web operations panel** (`tuxmend web`). Two-step confirmation is the default: preview the dry-run plan, then confirm. After a successful fix the scores and checklist refresh immediately. Pass `--readonly` for a view-only mode. The live tabs are labeled in Chinese.
 
 ![tuxmend operations panel](docs/web-panel.svg)
 
@@ -42,24 +42,72 @@ tuxmend --version
 
 ![tuxmend doctor interactive fix](docs/doctor.svg)
 
-Both figures follow the current panel layout and interactive doctor flow. The example VPS has exhausted memory, a large backlog of security updates, SSH password login still enabled, and brute-force sources. tuxmend puts those hidden problems in front of you and lets you decide item by item.
+The example host has exhausted memory, a backlog of security updates, SSH password login still enabled, and brute-force sources. tuxmend lists those findings and leaves the decision on each item to you.
 
----
+## Quick Start
 
-## Important notices
+Recommended install:
 
-- **Not antivirus.** tuxmend helps with bootstrap, inspection, and hardening. It does not detect malware and does not replace backups, EDR, or ordinary operations work.
-- **A clean report is not a guarantee.** A good score only means the checks that ran did not find an obvious problem.
-- **Dry-run by default.** Commands that change the system only print a plan unless you pass `--apply`.
-- **Backups before edits.** Config changes are backed up with a timestamp, but you should still keep your own backups and a console/VNC path in case you lock yourself out.
-- **Scan only machines you own or are authorized to test.** `ports --scan` is not a license to probe other people's systems.
-- **Cloud security groups stay your responsibility.** `sg` prints console steps for Aliyun, Tencent Cloud, Huawei Cloud, AWS, and Oracle. It never logs into a cloud account or changes rules for you. Do not expose SSH, MySQL, Redis, or similar ports to `0.0.0.0/0`.
-- **Data stays on the machine.** Reports, dashboard data, and `fleet` inventory are local. `fleet` uses your own SSH keys to reach your own hosts.
-- **MIT, no warranty.** The software is provided as-is. The authors are not liable for lockouts, data loss, or downtime.
+```bash
+curl -fsSL https://raw.githubusercontent.com/vplkos/tuxmend/main/install.sh | sudo sh
+```
 
----
+User install to `~/.local/bin/tuxmend` when you are not root:
 
-## Command overview
+```bash
+curl -fsSL https://raw.githubusercontent.com/vplkos/tuxmend/main/install.sh | sh
+```
+
+Inspect the installer before running it:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vplkos/tuxmend/main/install.sh -o install.sh
+less install.sh
+sudo sh install.sh
+```
+
+Or run from a checkout, or install the system command by hand:
+
+```bash
+git clone https://github.com/vplkos/tuxmend.git
+cd tuxmend
+python3 linux_guardian.py doctor
+sudo install -m 755 linux_guardian.py /usr/local/bin/tuxmend
+```
+
+The installer honors `TUXMEND_REF` (default `main`; pin a tag or commit such as `v0.6.1`), `TUXMEND_INSTALL_DIR`, and an optional `TUXMEND_SHA256`.
+
+Then follow these three steps:
+
+```bash
+tuxmend doctor
+sudo tuxmend doctor -i
+sudo tuxmend web
+```
+
+1. `tuxmend doctor` is a read-only checkup. It does not change the system.
+2. After you read the findings, run `sudo tuxmend doctor -i` or `sudo tuxmend fix` to repair items one by one.
+3. Open `sudo tuxmend web` when you want the local operations panel.
+
+`tuxmend --version` prints the installed version.
+
+## Recommended Workflow
+
+1. On a cloud VPS, start with `tuxmend sg`. When you are ready to open SSH, run `tuxmend sg --provider aws --port 22 --source <your-public-ip>` and confirm you can still connect from your own address.
+2. Run `tuxmend init`, review the plan, then `sudo tuxmend init --apply`. On Debian/Ubuntu and RHEL-family systems this refreshes package indexes on apt, installs security updates, installs baseline tools, sets timezone and NTP, and enables the host firewall after the SSH port is confirmed.
+3. On Arch, upgrade yourself with `pacman -Syu`. Neither `init` nor `update --apply` upgrades a rolling release.
+4. Check `tuxmend dns`, `tuxmend disk`, and `tuxmend ports`, then run `tuxmend doctor` for the overall picture.
+5. To act on findings, use `sudo tuxmend doctor -i` or `sudo tuxmend web`. Add `tuxmend fleet` once you have more than one machine.
+
+Append a daily report at 09:00:
+
+```cron
+0 9 * * * /usr/local/bin/tuxmend check >> /var/log/tuxmend.log 2>&1
+```
+
+Or install the optional timer with `sudo tuxmend service install --apply`.
+
+## Command Reference
 
 Commands that change the system stay in dry-run mode until you add `--apply`. Report-style commands can print structured JSON with `--json`. A few cases behave differently:
 
@@ -94,75 +142,12 @@ Commands that change the system stay in dry-run mode until you add `--apply`. Re
 | `service` | Optional systemd units: local dashboard + daily checkup | `install` / `status` / `uninstall`, `--apply` `--json` |
 | `uninstall` | Remove tuxmend-managed files, restore optimize changes, and list what is left untouched | `--apply` `--keep-config` `--json` |
 
-## Suggested first-day workflow
+<details>
+<summary>Show detailed usage for every subcommand</summary>
 
-1. If this is a cloud VPS, start with `tuxmend sg` for the ground rules. When you are ready to open SSH, run `tuxmend sg --provider aws --port 22 --source <your-public-ip>` and confirm you can still connect from your own address.
-2. Run `tuxmend init`, review the plan, then `sudo tuxmend init --apply`. On Debian/Ubuntu and RHEL-family systems this already refreshes package indexes on apt, installs security updates, installs baseline tools, sets timezone and NTP, and enables the host firewall after the SSH port is confirmed.
-3. On Arch, upgrade yourself with `pacman -Syu`; `init` will not do that for you. On other distros, use `tuxmend update` later if you want to review remaining packages, and add `sudo tuxmend update --apply --all` only when you want a full upgrade.
-4. Check `tuxmend dns`, `tuxmend disk`, and `tuxmend ports`.
-5. Run `tuxmend doctor` for the overall picture. To act on findings, use `sudo tuxmend doctor -i` or `sudo tuxmend web`.
-6. Add `tuxmend fleet` once you have more than one machine.
+### Overview
 
-## Command notes
-
-### `init`
-
-```bash
-tuxmend init
-sudo tuxmend init --apply
-```
-
-- Debian/Ubuntu: `apt-get update`, then the `tuxmend update --apply` safety gate, then `curl wget vim htop git ufw fail2ban unattended-upgrades`.
-- RHEL/CentOS/Rocky: the same update gate, then `curl wget vim htop git firewalld fail2ban`.
-- Arch: no automatic `pacman -Syu`. The plan tells you to upgrade and install packages yourself so you do not create a partial upgrade.
-- Sets the timezone to `Asia/Shanghai` and enables NTP. Both steps use `timedatectl` and stop with an error if systemd is not running.
-- On apt systems the firewall step still runs even if `ufw` was not installed yet; after packages land, tuxmend opens the detected SSH ports and then enables the firewall. dnf/yum does the same with firewalld. If the SSH port cannot be confirmed, the firewall is left alone.
-- SSH hardening only backs up `sshd_config`. Password login is never disabled automatically.
-
-### `clean`
-
-```bash
-tuxmend clean
-sudo tuxmend clean --apply
-```
-
-- Runs `apt-get clean` or `dnf/yum clean all`. If `journalctl` is present, it also runs `journalctl --vacuum-time=7d`.
-- If `docker` is installed and the daemon answers, the preview also lists reclaimable build cache and dangling images.
-- Does not run `autoremove`. Review `apt-get -s autoremove` yourself first.
-- Does not wipe `~/.cache`.
-- Does not delete Docker data by default. `--docker` or a separate panel confirmation runs `docker builder prune` and `docker image prune` only. Running containers and volumes stay untouched.
-- `--apply` requires root.
-
-### `update`
-
-```bash
-tuxmend update
-sudo tuxmend update --apply
-```
-
-- Read-only mode reports pending updates, security updates, the package list, reboot state, package-manager locks, free space on `/` and `/boot`, and automatic-update status.
-- `--apply` requires root, enough free disk, and no package manager already running.
-- The default is security updates only. A full system upgrade needs explicit `--all` and warns that services may restart briefly.
-- apt: uses `unattended-upgrade` when it is installed and configured safely; otherwise falls back to noninteractive `apt-get` with `DEBIAN_FRONTEND=noninteractive` and `--force-confdef --force-confold`. Automatic reboot still causes a refusal.
-- dnf/yum: `upgrade --security -y` by default; `--all` runs a full `upgrade -y`.
-- `tuxmend update --auto on/off` toggles periodic security updates (`unattended-upgrades` / `dnf-automatic` / a systemd timer) and stays in dry-run until `--apply`. dnf/yum needs systemd. On apt, the toggle cannot be enabled if `unattended-upgrades` is missing and systemd is not running.
-- pacman: never upgraded automatically. Run `pacman -Syu` yourself.
-- Never reboots the machine.
-
-### `dns`
-
-```bash
-tuxmend dns
-sudo tuxmend dns --apply
-sudo tuxmend dns --apply --servers 223.5.5.5,119.29.29.29
-```
-
-- Only public resolver addresses are accepted. Private, loopback, and `100.64.0.0/10` addresses are rejected.
-- Candidate servers are probed before anything is written.
-- If `systemd-resolved` is active, changes go through `resolvectl`. A NetworkManager or other `resolv.conf` symlink is not rewritten in place. Without systemd, a regular `resolv.conf` file can still be checked and updated.
-- The current config is backed up, name resolution is tested afterwards, and a failed test rolls the change back.
-
-### `doctor` / `fix`
+#### `doctor` / `fix`
 
 ```bash
 tuxmend doctor
@@ -180,65 +165,80 @@ sudo tuxmend fix
 
 The terminal UI is Chinese. In that loop, a fixable item is tagged for interactive repair, and a lockout-sensitive item is tagged as guidance only.
 
-### `web`
+#### `check` / `monitor` / `audit` / `disk`
 
 ```bash
-tuxmend web
-sudo tuxmend web
-tuxmend web --readonly
-tuxmend web --show-token
+tuxmend check
+tuxmend monitor --json
+tuxmend audit
+tuxmend disk
+tuxmend doctor --json
 ```
 
-- Binds to `127.0.0.1:8765` by default. Use an SSH tunnel or a private network if you need to view it remotely.
-- A token is always required. If you omit `--token`, tuxmend reads or creates a local token file: `~/.config/tuxmend/web.token` for a normal user, `/var/lib/tuxmend/web.token` for root, mode `0600`. The token is never written into the systemd unit or process command line. `--show-token` prints the saved value.
-- The top navigation has five categories: Overview (default), Maintenance, Performance, Security, and Ops. The live panel labels those tabs in Chinese.
-- Overview shows the overall health score, security audit score, green/yellow/red counts, and four shortcut buttons. Fixable checklist items can be previewed and applied; Skip for now hides an item for this session. Any successful write in any category refreshes the scores and lists immediately.
-- By default this is an operations panel with two-step confirmation: preview the dry-run plan, then confirm before applying. It can clean caches, install security or full updates, apply or restore optimize changes, switch mirrors, change timezone/NTP/hostname, save notify/fleet forms, disable or re-enable non-core startup units, and refresh fleet checks.
-- Notify and fleet can be filled in on the page. Secrets are shown only as configured, never echoed back.
-- Every POST write checks same-origin Host/Origin and a CSRF token, so a malicious page in the local browser cannot trigger actions.
-- `--readonly` restores view-only mode: write APIs return 405 and action buttons are hidden.
-- A non-root session can preview plans; applying changes requires `sudo tuxmend web`.
-- Disabling SSH password login and resetting the firewall stay copy-paste guidance only. The panel will not lock you out with one click.
-- Panel writes are appended to a local audit log that the UI can display.
-- Without systemd the panel can still be started by hand. Timezone, NTP, and startup-service actions that need systemd are hidden or reported as unavailable.
+`audit` reads `sshd_config` and its `Include` files. If the firewall state cannot be read without root, the result is reported as unknown / needs sudo, not as enabled. Without systemd, the failed-service check is marked as skipped. `disk` reports capacity, inodes, journals, package caches, Docker usage, large directories, and SMART. It does not delete files.
 
-### `fleet`
+### Maintenance
+
+#### `init`
 
 ```bash
-tuxmend fleet add --name nyc-01 --host 1.2.3.4 --user root --identity ~/.ssh/id_ed25519
-tuxmend fleet list
-tuxmend fleet
-tuxmend fleet remove --name nyc-01
+tuxmend init
+sudo tuxmend init --apply
 ```
 
-- The default action is `check`. If the remote host has `tuxmend`, it runs `doctor --json`; otherwise it falls back to basic host facts.
-- Inventory lives in `~/.config/tuxmend/fleet.json` unless you pass `--config`. Passwords are never stored.
-- Host, user, and identity values are validated so SSH options cannot be smuggled in. IPv6 targets are contacted as `[addr]`.
+- Debian/Ubuntu: `apt-get update`, then the `tuxmend update --apply` safety gate, then `curl wget vim htop git ufw fail2ban unattended-upgrades`.
+- RHEL/CentOS/Rocky: the same update gate, then `curl wget vim htop git firewalld fail2ban`.
+- Arch: no automatic `pacman -Syu`. The plan tells you to upgrade and install packages yourself so you do not create a partial upgrade.
+- Sets the timezone to `Asia/Shanghai` and enables NTP. Both steps use `timedatectl` and stop with an error if systemd is not running.
+- On apt systems the firewall step still runs even if `ufw` was not installed yet; after packages land, tuxmend opens the detected SSH ports and then enables the firewall. dnf/yum does the same with firewalld. If the SSH port cannot be confirmed, the firewall is left alone.
+- SSH hardening only backs up `sshd_config`. Password login is never disabled automatically.
 
-### `ports`
+#### `update`
 
 ```bash
-tuxmend ports
-tuxmend ports --scan 1.2.3.4 --ports 22,80,443 --i-own-it
+tuxmend update
+sudo tuxmend update --apply
 ```
 
-- Local mode uses `ss` and highlights services bound to all interfaces or a public address. If `ss` is missing, the report says so instead of claiming nothing is listening.
-- `--scan` also requires `--i-own-it`. A single scan is capped at 2048 ports.
-- Scan only hosts you own or are authorized to test.
+- Read-only mode reports pending updates, security updates, the package list, reboot state, package-manager locks, free space on `/` and `/boot`, and automatic-update status.
+- `--apply` requires root, enough free disk, and no package manager already running.
+- The default is security updates only. A full system upgrade needs explicit `--all` and warns that services may restart briefly.
+- apt: uses `unattended-upgrade` when it is installed and configured safely; otherwise falls back to noninteractive `apt-get` with `DEBIAN_FRONTEND=noninteractive` and `--force-confdef --force-confold`. Automatic reboot still causes a refusal.
+- dnf/yum: `upgrade --security -y` by default; `--all` runs a full `upgrade -y`.
+- `tuxmend update --auto on/off` toggles periodic security updates (`unattended-upgrades` / `dnf-automatic` / a systemd timer) and stays in dry-run until `--apply`. dnf/yum needs systemd. On apt, the toggle cannot be enabled if `unattended-upgrades` is missing and systemd is not running.
+- pacman: never upgraded automatically. Run `pacman -Syu` yourself.
+- Never reboots the machine.
 
-### `sg`
+#### `clean`
 
 ```bash
-tuxmend sg
-tuxmend sg --provider aws --port 22 --source 1.2.3.4
+tuxmend clean
+sudo tuxmend clean --apply
 ```
 
-- `--provider` accepts `aliyun`, `tencent`, `huawei`, `aws`, and `oracle`. Unknown values fall back to a generic walkthrough.
-- Without `--port`, you only get the general rules. With a port, you get console steps for that provider.
-- `--proto` defaults to `tcp`. For SSH, an omitted `--source` becomes the placeholder `<your-public-ip>/32`.
-- tuxmend does not call cloud APIs or change security-group rules.
+- Runs `apt-get clean` or `dnf/yum clean all`. If `journalctl` is present, it also runs `journalctl --vacuum-time=7d`.
+- If `docker` is installed and the daemon answers, the preview also lists reclaimable build cache and dangling images.
+- Does not run `autoremove`. Review `apt-get -s autoremove` yourself first.
+- Does not wipe `~/.cache`.
+- Does not delete Docker data by default. `--docker` or a separate panel confirmation runs `docker builder prune` and `docker image prune` only. Running containers and volumes stay untouched.
+- `--apply` requires root.
 
-### `optimize`
+#### `mirror`
+
+```bash
+tuxmend mirror test
+tuxmend mirror set tuna
+sudo tuxmend mirror set tuna --apply
+```
+
+- Built-in choices: official, TUNA, USTC, Aliyun, and Tencent Cloud. `test` measures HTTP/HTTPS reachability and latency with the standard library, then recommends the fastest reachable mirror. `status` is the same as `test`.
+- Only the distro main source is rewritten. Docker, Nginx, NodeSource, and other third-party sources stay untouched.
+- Supports classic `/etc/apt/sources.list` and DEB822 `ubuntu.sources` / `debian.sources`. On RHEL/Rocky/Alma only the main repo files are considered.
+- The current files are backed up and written atomically. After the switch tuxmend refreshes the index (`apt-get update` / `dnf makecache`) and rolls back automatically if that fails.
+
+### Performance
+
+#### `optimize`
 
 ```bash
 tuxmend optimize
@@ -264,87 +264,7 @@ There are seven reversible items:
 - OpenVZ, LXC, Docker, and filesystems such as Btrfs refuse swapfile creation with a clear reason. Restore and uninstall remove only the marked swapfile that tuxmend created.
 - CPU governors, transparent huge pages, fstab, and broad kernel tuning are left alone.
 
-### `service`
-
-```bash
-tuxmend service
-sudo tuxmend service install --apply
-sudo tuxmend service uninstall --apply
-```
-
-- Optional. Manual `doctor` / `web` works without it.
-- Installs `tuxmend-web.service` (localhost only; token comes from `/var/lib/tuxmend/web.token`, not the unit file) and `tuxmend-doctor.timer` (daily checkup; see `journalctl -u tuxmend-doctor`).
-- Units set `NoNewPrivileges`, `ProtectSystem=full`, and `ProtectHome=read-only`.
-- Existing units that tuxmend does not manage, and symlink targets, are not overwritten or deleted.
-- The root service only starts from a root-owned, non-writable `/usr/local/bin/tuxmend` or `/usr/bin/tuxmend`.
-- Without systemd, install is refused with a clear message.
-
-### `uninstall`
-
-```bash
-tuxmend uninstall
-sudo tuxmend uninstall --apply
-sudo tuxmend uninstall --apply --keep-config
-```
-
-- Removes managed systemd units, the optimize sysctl file after restoring runtime values, `/etc/systemd/journald.conf.d/99-tuxmend.conf`, fstrim if tuxmend enabled it, the marked swapfile that tuxmend created, `/usr/local/bin/tuxmend`, `~/.config/tuxmend` (including the original sudo user), `/var/lib/tuxmend`, and the log file.
-- Leaves timestamped `.bak-*` files, packages installed by `init`, firewall/DNS/timezone changes, the git checkout, and other users' config directories.
-- Refuses to delete a binary without the tuxmend marker, or a unit/file that tuxmend does not manage.
-- `--keep-config` keeps `~/.config/tuxmend`.
-
-### `startup`
-
-```bash
-tuxmend startup
-tuxmend startup disable cups.service
-sudo tuxmend startup disable cups.service --apply
-sudo tuxmend startup enable cups.service --apply
-```
-
-- Lists systemd enabled services as protected / keep / optional. `list` is the same as the default `status` action.
-- Core units such as `ssh`, `sshd`, `networking`, `systemd-networkd`, `NetworkManager`, `ufw`, `firewalld`, and `systemd-journald` cannot be disabled.
-- Dry-run by default. Hosts without systemd get a clear message instead of a crash.
-
-### `logins`
-
-```bash
-tuxmend logins
-tuxmend doctor
-```
-
-- Reads `journalctl`, `/var/log/auth.log`, `/var/log/secure`, and `last` when they exist.
-- Summarizes successful login IPs, public IPs worth checking, and high-volume SSH failure sources. The same findings appear in `audit`, `doctor`, and the web panel.
-
-### `notify`
-
-```bash
-tuxmend notify set --webhook https://example.com/hook
-tuxmend notify set --telegram-token 123:ABC --telegram-chat 42
-tuxmend notify set --wecom-webhook https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...
-tuxmend notify test
-tuxmend doctor --notify
-tuxmend check --notify
-```
-
-- Uses only the standard library to send HTTPS POST requests. Config lives in `~/.config/tuxmend/notify.json` with mode `0600`. Pass `--config` to use another path.
-- `notify show` reports that a channel is configured and never prints secrets.
-- `doctor --notify` / `check --notify` send a summary when a red finding is present.
-- `notify show --json` and `notify test --json` print JSON. `notify set` writes the file and prints a confirmation line.
-
-### `mirror`
-
-```bash
-tuxmend mirror test
-tuxmend mirror set tuna
-sudo tuxmend mirror set tuna --apply
-```
-
-- Built-in choices: official, TUNA, USTC, Aliyun, and Tencent Cloud. `test` measures HTTP/HTTPS reachability and latency with the standard library, then recommends the fastest reachable mirror. `status` is the same as `test`.
-- Only the distro main source is rewritten. Docker, Nginx, NodeSource, and other third-party sources stay untouched.
-- Supports classic `/etc/apt/sources.list` and DEB822 `ubuntu.sources` / `debian.sources`. On RHEL/Rocky/Alma only the main repo files are considered.
-- The current files are backed up and written atomically. After the switch tuxmend refreshes the index (`apt-get update` / `dnf makecache`) and rolls back automatically if that fails.
-
-### `tz` / `hostname`
+#### `tz` / `hostname`
 
 ```bash
 tuxmend tz
@@ -361,38 +281,164 @@ sudo tuxmend hostname set web-01 --apply
 - Changing the timezone or toggling NTP uses `timedatectl` and needs systemd. Hostname changes fall back to the `hostname` command when systemd is not running.
 - The panel settings card can pick a timezone, enable NTP, and change the hostname, still with preview then confirm.
 
-### Other read-only commands
+#### `startup`
 
 ```bash
-tuxmend check
-tuxmend monitor --json
-tuxmend audit
-tuxmend disk
-tuxmend doctor --json
+tuxmend startup
+tuxmend startup disable cups.service
+sudo tuxmend startup disable cups.service --apply
+sudo tuxmend startup enable cups.service --apply
 ```
 
-`audit` reads `sshd_config` and its `Include` files. If the firewall state cannot be read without root, the result is reported as unknown / needs sudo, not as enabled. Without systemd, the failed-service check is marked as skipped.
+- Lists systemd enabled services as protected / keep / optional. `list` is the same as the default `status` action.
+- Core units such as `ssh`, `sshd`, `networking`, `systemd-networkd`, `NetworkManager`, `ufw`, `firewalld`, and `systemd-journald` cannot be disabled.
+- Dry-run by default. Hosts without systemd get a clear message instead of a crash.
 
-## Security principles
+### Security
 
-These are the operating defaults. The full boundaries are in the notices above.
+#### `dns`
 
-- System-changing commands print a plan unless you pass `--apply`.
-- `sshd_config`, `resolv.conf`, and optimize drop-in files are copied aside with a timestamp before edits.
-- SSH password login is never turned off automatically. Host firewalls are enabled only after the detected SSH ports are allowed.
-- `web` binds to `127.0.0.1:8765` by default and always requires a token. Writes need two-step confirmation; pass `--readonly` for a view-only panel.
-- The default installs security updates only; a full upgrade needs `--all`. Updates never reboot the box.
-- Standard library only. Copy the script and run it with Python 3.
-
-## Scheduled checks
-
-Append a daily report at 09:00:
-
-```cron
-0 9 * * * /usr/local/bin/tuxmend check >> /var/log/tuxmend.log 2>&1
+```bash
+tuxmend dns
+sudo tuxmend dns --apply
+sudo tuxmend dns --apply --servers 223.5.5.5,119.29.29.29
 ```
 
-Or install the optional timer with `sudo tuxmend service install --apply`.
+- Only public resolver addresses are accepted. Private, loopback, and `100.64.0.0/10` addresses are rejected.
+- Candidate servers are probed before anything is written.
+- If `systemd-resolved` is active, changes go through `resolvectl`. A NetworkManager or other `resolv.conf` symlink is not rewritten in place. Without systemd, a regular `resolv.conf` file can still be checked and updated.
+- The current config is backed up, name resolution is tested afterwards, and a failed test rolls the change back.
+
+#### `logins`
+
+```bash
+tuxmend logins
+tuxmend doctor
+```
+
+- Reads `journalctl`, `/var/log/auth.log`, `/var/log/secure`, and `last` when they exist.
+- Summarizes successful login IPs, public IPs worth checking, and high-volume SSH failure sources. The same findings appear in `audit`, `doctor`, and the web panel.
+
+#### `ports`
+
+```bash
+tuxmend ports
+tuxmend ports --scan 1.2.3.4 --ports 22,80,443 --i-own-it
+```
+
+- Local mode uses `ss` and highlights services bound to all interfaces or a public address. If `ss` is missing, the report says so instead of claiming nothing is listening.
+- `--scan` also requires `--i-own-it`. A single scan is capped at 2048 ports.
+- Scan only hosts you own or are authorized to test.
+
+#### `sg`
+
+```bash
+tuxmend sg
+tuxmend sg --provider aws --port 22 --source 1.2.3.4
+```
+
+- `--provider` accepts `aliyun`, `tencent`, `huawei`, `aws`, and `oracle`. Unknown values fall back to a generic walkthrough.
+- Without `--port`, you only get the general rules. With a port, you get console steps for that provider.
+- `--proto` defaults to `tcp`. For SSH, an omitted `--source` becomes a placeholder for your public IP with a `/32` suffix.
+- tuxmend does not call cloud APIs or change security-group rules.
+
+### Ops
+
+#### `web`
+
+```bash
+tuxmend web
+sudo tuxmend web
+tuxmend web --readonly
+tuxmend web --show-token
+```
+
+- Binds to `127.0.0.1:8765` by default. Use an SSH tunnel or a private network if you need to view it remotely.
+- A token is always required. If you omit `--token`, tuxmend reads or creates a local token file: `~/.config/tuxmend/web.token` for a normal user, `/var/lib/tuxmend/web.token` for root, mode `0600`. The token is never written into the systemd unit or process command line. `--show-token` prints the saved value.
+- The top navigation has five categories: Overview (default), Maintenance, Performance, Security, and Ops. The live panel labels those tabs in Chinese.
+- Overview shows the overall health score, security audit score, green/yellow/red counts, and four shortcut buttons. Fixable checklist items can be previewed and applied; Skip for now hides an item for this session. Any successful write in any category refreshes the scores and lists immediately.
+- By default this is an operations panel with two-step confirmation: preview the dry-run plan, then confirm before applying. It can clean caches, install security or full updates, apply or restore optimize changes, switch mirrors, change timezone/NTP/hostname, save notify/fleet forms, disable or re-enable non-core startup units, and refresh fleet checks.
+- Notify and fleet can be filled in on the page. Secrets are shown only as configured, never echoed back.
+- Every POST write checks same-origin Host/Origin and a CSRF token, so a malicious page in the local browser cannot trigger actions.
+- `--readonly` restores view-only mode: write APIs return 405 and action buttons are hidden.
+- A non-root session can preview plans; applying changes requires `sudo tuxmend web`.
+- Disabling SSH password login and resetting the firewall stay copy-paste guidance only. The panel will not lock you out with one click.
+- Panel writes are appended to a local audit log that the UI can display.
+- Without systemd the panel can still be started by hand. Timezone, NTP, and startup-service actions that need systemd are hidden or reported as unavailable.
+
+#### `fleet`
+
+```bash
+tuxmend fleet add --name nyc-01 --host 1.2.3.4 --user root --identity ~/.ssh/id_ed25519
+tuxmend fleet list
+tuxmend fleet
+tuxmend fleet remove --name nyc-01
+```
+
+- The default action is `check`. If the remote host has `tuxmend`, it runs `doctor --json`; otherwise it falls back to basic host facts.
+- Inventory lives in `~/.config/tuxmend/fleet.json` unless you pass `--config`. Passwords are never stored.
+- Host, user, and identity values are validated so SSH options cannot be smuggled in. IPv6 targets are contacted as `[addr]`.
+
+#### `notify`
+
+```bash
+tuxmend notify set --webhook https://example.com/hook
+tuxmend notify set --telegram-token 123:ABC --telegram-chat 42
+tuxmend notify set --wecom-webhook https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...
+tuxmend notify test
+tuxmend doctor --notify
+tuxmend check --notify
+```
+
+- Uses only the standard library to send HTTPS POST requests. Config lives in `~/.config/tuxmend/notify.json` with mode `0600`. Pass `--config` to use another path.
+- `notify show` reports that a channel is configured and never prints secrets.
+- `doctor --notify` / `check --notify` send a summary when a red finding is present.
+- `notify show --json` and `notify test --json` print JSON. `notify set` writes the file and prints a confirmation line.
+
+#### `service`
+
+```bash
+tuxmend service
+sudo tuxmend service install --apply
+sudo tuxmend service uninstall --apply
+```
+
+- Optional. Manual `doctor` / `web` works without it.
+- Installs `tuxmend-web.service` (localhost only; token comes from `/var/lib/tuxmend/web.token`, not the unit file) and `tuxmend-doctor.timer` (daily checkup; see `journalctl -u tuxmend-doctor`).
+- Units set `NoNewPrivileges`, `ProtectSystem=full`, and `ProtectHome=read-only`.
+- Existing units that tuxmend does not manage, and symlink targets, are not overwritten or deleted.
+- The root service only starts from a root-owned, non-writable `/usr/local/bin/tuxmend` or `/usr/bin/tuxmend`.
+- Without systemd, install is refused with a clear message.
+
+#### `uninstall`
+
+```bash
+tuxmend uninstall
+sudo tuxmend uninstall --apply
+sudo tuxmend uninstall --apply --keep-config
+```
+
+- Removes managed systemd units, the optimize sysctl file after restoring runtime values, `/etc/systemd/journald.conf.d/99-tuxmend.conf`, fstrim if tuxmend enabled it, the marked swapfile that tuxmend created, `/usr/local/bin/tuxmend`, `~/.config/tuxmend` (including the original sudo user), `/var/lib/tuxmend`, and the log file.
+- Leaves timestamped `.bak-*` files, packages installed by `init`, firewall/DNS/timezone changes, the git checkout, and other users' config directories.
+- Refuses to delete a binary without the tuxmend marker, or a unit/file that tuxmend does not manage.
+- `--keep-config` keeps `~/.config/tuxmend`.
+- A user install at `~/.local/bin/tuxmend`, or a custom install directory, is not removed by uninstall. Delete that binary yourself.
+
+</details>
+
+## Security Design
+
+These are the operating defaults.
+
+- **Dry-run by default.** System-changing commands print a plan unless you pass `--apply`. Panel writes need two-step confirmation.
+- **Atomic writes and timestamped backups.** `sshd_config`, `resolv.conf`, mirror files, and optimize drop-ins are copied aside as `.bak-YYYYMMDDHHMMSS` before edits. Critical files are written through a same-directory temporary file and then replaced.
+- **SSH and firewall lockout guards.** Password login is never turned off automatically. ufw/firewalld is enabled only after the detected SSH ports are allowed. If those ports cannot be confirmed, the firewall step is refused. Keep a cloud console or VNC session anyway.
+- **Local panel.** `web` binds to `127.0.0.1:8765` by default and always requires a token. Every POST write checks same-origin Host/Origin and a CSRF token. Pass `--readonly` for a view-only panel.
+- **Update policy.** The default installs security updates only. A full upgrade needs `--all`. Updates never reboot the box.
+- **Data stays on the machine.** Reports, dashboard data, and `fleet` inventory are local. `fleet` uses your own SSH keys to reach your own hosts.
+- **Scans and security groups.** `ports --scan` is only for machines you own or are authorized to test. `sg` prints console steps for Aliyun, Tencent Cloud, Huawei Cloud, AWS, and Oracle. It never logs into a cloud account or changes rules. Do not expose SSH, MySQL, Redis, or similar ports to `0.0.0.0/0`.
+
+**Scope and warranty.** tuxmend helps with bootstrap, inspection, and hardening. It is not antivirus and does not replace backups, EDR, or ordinary operations work. A clean report only means the checks that ran did not find an obvious problem. The software is MIT-licensed and provided as-is, without warranty. The authors are not liable for lockouts, data loss, or downtime. See [LICENSE](LICENSE).
 
 ## FAQ
 
@@ -417,7 +463,10 @@ Most of it does. Core checks, `clean`, `update`, `mirror`, `dns`, `disk`, `ports
 **Can this lock me out of SSH?**  
 Password login is not disabled for you. ufw/firewalld is enabled only after the detected SSH ports are allowed; if those ports cannot be confirmed, the firewall step is refused. Keep a cloud console or VNC session anyway.
 
-## Supported platforms
+**Why is `tuxmend` not found after a user install?**  
+A non-root install writes `~/.local/bin/tuxmend`. If that directory is not on `PATH`, add it using the hint printed at the end of the installer.
+
+## Supported Platforms
 
 - Debian / Ubuntu (apt)
 - RHEL / CentOS / Rocky (dnf/yum)
@@ -429,4 +478,4 @@ When the process is not root, `ss`/`ufw` is missing, or systemd is not running, 
 
 ## License
 
-MIT. Provided as-is, without warranty. See the notices above and [LICENSE](LICENSE).
+MIT. Provided as-is, without warranty. See [Security Design](#security-design) and [LICENSE](LICENSE).

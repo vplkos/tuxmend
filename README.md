@@ -1,74 +1,122 @@
-# tuxmend — Linux 安全管家
+<div align="center">
+  <img src="docs/logo.svg" width="76" height="76" alt="tuxmend logo" />
+  <h1>tuxmend</h1>
+  <p>轻量、零依赖的 Linux 服务器体检与安全运维管家</p>
+  <p>
+    <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white" alt="Python 3" /></a>
+    <a href="#安全设计"><img src="https://img.shields.io/badge/dependencies-stdlib%20only-2ea44f" alt="Zero Dependencies" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" /></a>
+    <a href="#支持平台"><img src="https://img.shields.io/badge/distros-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Arch-orange" alt="Distros" /></a>
+    <a href="https://github.com/vplkos/tuxmend"><img src="https://img.shields.io/badge/version-v0.6.1-informational" alt="v0.6.1" /></a>
+  </p>
+  <p>简体中文 · <a href="README_EN.md">English</a></p>
+  <p>
+    <a href="#快速开始">快速开始</a> ·
+    <a href="#核心能力">核心能力</a> ·
+    <a href="#界面预览">界面预览</a> ·
+    <a href="#命令参考">命令参考</a> ·
+    <a href="#安全设计">安全设计</a> ·
+    <a href="#常见问题">常见问题</a>
+  </p>
+</div>
 
-简体中文 | [English](README_EN.md)
+tuxmend 是一个单文件 Python 3 工具，用来体检 Linux 服务器、给出可执行的下一步，并在确认后完成修复。新机初始化、安全更新、DNS、磁盘、端口、本机操作面板和多机巡检都在同一个脚本里。命令行界面目前为中文。
 
-[![Python 3](https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-2ea44f)](#安全原则)
-[![MIT License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Distros](https://img.shields.io/badge/distros-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Arch-orange)](#支持)
-[![v0.6.1](https://img.shields.io/badge/version-v0.6.1-informational)](https://github.com/vplkos/tuxmend)
+## 核心能力
 
-买了 VPS，却不知道下一步该干什么？先跑一遍 `tuxmend doctor`。它会把平时看不见的问题摊开，并告诉你下一步敲什么。
+| 能力 | 说明 |
+|---|---|
+| 零依赖单文件 | 只用 Python 3 标准库。拷贝 `linux_guardian.py` 即可运行，安装后命令名为 `tuxmend`。 |
+| 默认 Dry-Run 与两步确认 | 会改系统的命令不加 `--apply` 只出计划。Web 面板先预览，再二次确认执行。 |
+| 交互式终端修复 | `sudo tuxmend doctor -i` 或 `sudo tuxmend fix` 按编号逐项处理，可跳过，修完立刻刷新状态。 |
+| 五分类 Web 控制面板 | `tuxmend web` 默认监听 `127.0.0.1:8765`，按体检与概览 / 系统维护 / 性能与基础 / 安全防护 / 运维扩展组织操作。 |
+| 防锁死安全边界 | 不自动关闭 SSH 密码登录。启用防火墙前必须先放行探测到的 SSH 端口；探测不到就拒绝启用。 |
 
-tuxmend 是一个零依赖的 Python 3 脚本。新机初始化、打补丁、换源、改时区和主机名、本机操作面板、多机巡检，都可以从这里开始。不用背一长串命令，也不用到处抄教程。
+## 界面预览
 
-## 快速上手
+**Web 操作面板**（`tuxmend web`）。默认两步确认：先预览 dry-run 计划，再确认执行。修完后分数和清单立刻刷新。需要纯只读时加 `--readonly`。
 
-新机器上大约一分钟就能看到体检结果。先只读检查，再决定要不要改系统：
+![tuxmend 安全操作面板](docs/web-panel.svg)
+
+**交互式终端体检**。不带参数的 `tuxmend doctor` 只读。`sudo tuxmend doctor -i` 或 `sudo tuxmend fix` 按编号处理剩余红黄项，可跳过，也可选择只装安全更新或全部更新。
+
+![tuxmend doctor 交互式逐项修复](docs/doctor.svg)
+
+示例主机内存耗尽、安全更新积压、SSH 仍允许密码登录，并出现暴破来源。tuxmend 把这些检查结果列出来，由你逐项决定是否处理。
+
+## 快速开始
+
+推荐安装方式：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vplkos/tuxmend/main/install.sh | sudo sh
+```
+
+非 root 用户安装到 `~/.local/bin/tuxmend`：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vplkos/tuxmend/main/install.sh | sh
+```
+
+先检查安装脚本再执行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vplkos/tuxmend/main/install.sh -o install.sh
+less install.sh
+sudo sh install.sh
+```
+
+也可以从源码运行，或手动安装系统命令：
 
 ```bash
 git clone https://github.com/vplkos/tuxmend.git
 cd tuxmend
 python3 linux_guardian.py doctor
+sudo install -m 755 linux_guardian.py /usr/local/bin/tuxmend
 ```
 
-想装成系统命令：
+安装脚本支持 `TUXMEND_REF`（默认 `main`，可钉到 `v0.6.1` 这类 tag 或 commit）、`TUXMEND_INSTALL_DIR` 和可选的 `TUXMEND_SHA256`。
+
+装好后按这三步走：
 
 ```bash
-sudo install -m 755 linux_guardian.py /usr/local/bin/tuxmend
 tuxmend doctor
-tuxmend --version
+sudo tuxmend doctor -i
+sudo tuxmend web
 ```
 
-`doctor` 只读，不改任何配置。看懂结论后，可以运行 `sudo tuxmend doctor -i`（或 `sudo tuxmend fix`）进入交互式逐项修复：改一项立刻刷新状态，剩下的可以自己选改不改。
+1. `tuxmend doctor` 只读体检，不改任何配置。
+2. 看懂结论后，用 `sudo tuxmend doctor -i`（或 `sudo tuxmend fix`）逐项修复。
+3. 需要图形化操作时，打开 `sudo tuxmend web`。
 
-## 长啥样
+`tuxmend --version` 可确认当前版本。
 
-**Web 操作面板**（`tuxmend web`）。面板把一台服务器分成 5 类：体检与概览、系统维护、性能与基础、安全防护、运维扩展。默认两步确认：先预览 dry-run 计划，再确认执行；修完立刻刷新分数和清单。需要纯只读时加 `--readonly`。
+## 推荐工作流
 
-![tuxmend 安全操作面板](docs/web-panel.svg)
+1. 云主机先跑 `tuxmend sg` 看安全组原则。准备放行 SSH 时，再用 `tuxmend sg --provider tencent --port 22 --source <你的公网IP>` 生成控制台步骤，并确认自己的 IP 仍能连上。
+2. `tuxmend init` 查看初始化计划，确认后执行 `sudo tuxmend init --apply`。Debian/Ubuntu 和 RHEL 系会刷新软件源（apt）、安装安全更新、装基础工具、设置时区和 NTP，并在确认 SSH 端口后启用防火墙。
+3. Arch 请自行执行 `pacman -Syu`。`init` 和 `update --apply` 都不会替你升级滚动发行版。
+4. 用 `tuxmend dns`、`tuxmend disk`、`tuxmend ports` 做专项检查，再用 `tuxmend doctor` 看总评。
+5. 需要动手时运行 `sudo tuxmend doctor -i`，或打开 `sudo tuxmend web`。机器多了再用 `tuxmend fleet`。
 
-**终端交互式体检修复**。不带参数的 `tuxmend doctor` 只读；`sudo tuxmend doctor -i` 或 `sudo tuxmend fix` 按编号逐项处理，可跳过，也可选择只装安全更新或全部更新。
+每天 9 点把报告追加到日志：
 
-![tuxmend doctor 交互式逐项修复](docs/doctor.svg)
+```cron
+0 9 * * * /usr/local/bin/tuxmend check >> /var/log/tuxmend.log 2>&1
+```
 
-上面两张图按当前面板布局和交互修复流程绘制。示例是一台典型 VPS：内存吃满被标红、还有大量安全更新没打、SSH 仍开着密码登录，并出现暴破来源。tuxmend 把这些平时看不见的问题摆到你面前，并让你逐项决定改不改。
+也可以安装可选的 systemd timer：`sudo tuxmend service install --apply`。
 
----
+## 命令参考
 
-## 重要声明（先看完再用）
-
-- **不是杀毒软件**：tuxmend 是初始化、巡检和加固辅助工具，不查杀病毒木马，不能替代杀毒/EDR、备份和正规运维。
-- **不保证绝对安全**：巡检通过、评分好看，只代表已检查项没发现明显问题，不代表机器不会被入侵。
-- **默认 dry-run**：会改系统的命令不加 `--apply` 只出计划、不动系统。先看懂计划，再决定要不要执行。
-- **改前备份**：涉及配置修改时先自动备份（带时间戳），但你自己仍应另行备份重要数据和配置。执行前确认有控制台/VNC 等兜底入口。
-- **扫描仅限自有机器**：`ports --scan` 只能扫你自己拥有或已获明确授权的机器。
-- **云安全组责任在用户**：`sg` 只给阿里云/腾讯云/华为云/AWS/Oracle 的安全组配置引导，不替你登录云控制台、不替你改规则。尤其别把 SSH/MySQL/Redis 等端口对 `0.0.0.0/0` 全网放行。
-- **数据只在本机**：巡检结果、面板数据、`fleet` 配置都只存在本机。`fleet` 仅通过你自己的 SSH 密钥连接你自己的机器。
-- **开源 MIT、无担保**：本项目以 MIT 协议开源，按「现状」提供。因使用本工具造成的锁死、数据丢失、服务中断等损失，作者不承担责任。
-
----
-
-## 命令总览
-
-会改系统的命令默认 dry-run，必须显式加 `--apply`。报告类命令都可以加 `--json` 输出结构化结果。下面几处例外请单独记住：
+会改系统的命令默认 dry-run，必须显式加 `--apply`。报告类命令都可以加 `--json`。下面几处例外请单独记住：
 
 - `web` 启动网页面板，不会打印 JSON。
 - `fix --json` 和 `doctor -i --json` 会跳过交互循环，直接打印与 `doctor --json` 相同的体检结果。
 - `notify show` / `notify test` 支持 `--json`；`notify set` 写入配置后只打印确认信息。
 - `fleet remove` 只打印删除结果。
 
-| 命令 | 干什么 | 常用参数 |
+| 命令 | 作用 | 常用参数 |
 |---|---|---|
 | `init` | 新机初始化计划：更新软件源、走 `update` 安全门、装基础工具、时区、NTP、防火墙放行 SSH、SSH 加固提示 | `--apply` `--json` |
 | `clean` | 清理包管理器缓存，并在有 `journalctl` 时把日志 vacuum 到 7 天；先估算可回收空间。有 Docker 时额外预览悬空镜像和构建缓存 | `--apply` `--docker` `--json` |
@@ -76,14 +124,14 @@ tuxmend --version
 | `audit` | 安全巡检评分：SSH root/密码登录、防火墙、fail2ban、自动更新、磁盘水位 | `--json` |
 | `check` | `monitor` + `audit`；发现红灯时可推送摘要 | `--json` `--notify` |
 | `update` | 看待更新包清单、安全更新、是否需重启/锁/磁盘；默认只装安全补丁，`--all` 才做全部系统更新；可开关自动安全更新。永不自动重启 | `--apply` `--all` `--auto on/off` `--json` |
-| `dns` | DNS 体检：nameserver 实测、识别 `100.64.0.0/10` 内网 DNS 被 Tailscale 吞掉的坑 | `--apply` `--servers` `--json` |
+| `dns` | DNS 体检：nameserver 实测、识别 `100.64.0.0/10` 内网 DNS 被 Tailscale 吞掉的情况 | `--apply` `--servers` `--json` |
 | `disk` | 磁盘体检：容量/inode/journal/apt/docker 占用/大目录/SMART，只报不删 | `--json` |
 | `doctor` | 一键体检：红黄绿结论 + 每条可复制修复命令。`-i` 进入交互式逐项修复 | `--json` `--notify` `-i`/`--interactive` |
 | `fix` | 交互式逐项修复，等同 `doctor -i`。非交互终端会直接退出；加 `--json` 则只打印体检 JSON | `--json` |
 | `logins` | 登录来源与 SSH 暴破检测，只读 | `--json` |
 | `startup` | 开机自启服务清单与禁用建议；核心服务禁止禁用 | `status`/`list`/`disable`/`enable`，`--apply` `--json` |
 | `notify` | 告警推送：Webhook / Telegram / 企业微信 | `show`/`set`/`test`，`--webhook` `--wecom-webhook` `--telegram-token` `--telegram-chat` `--config`；`show`/`test` 可用 `--json` |
-| `web` | 5 分类操作面板：体检清单可逐项预览/跳过，修完自动刷新；默认 `127.0.0.1:8765` + token；`--readonly` 退回只读 | `--host` `--port` `--token` `--readonly` `--show-token` |
+| `web` | 五分类操作面板：体检清单可逐项预览/跳过，修完自动刷新；默认 `127.0.0.1:8765` + token；`--readonly` 退回只读 | `--host` `--port` `--token` `--readonly` `--show-token` |
 | `fleet` | 用 SSH 密钥批量巡检你自己的多台机器 | `list`/`add`/`remove`/`check`，`--name` `--host` `--user` `--port` `--identity` `--config`；`list`/`add`/`check` 可用 `--json` |
 | `ports` | 本机监听端口巡检；可选扫描自己机器的开放端口 | `--scan` `--ports` `--i-own-it` `--json` |
 | `sg` | 云安全组引导；不带 `--port` 时只打印通用原则 | `--provider` `--port` `--proto` `--source` `--json` |
@@ -94,20 +142,42 @@ tuxmend --version
 | `service` | 可选 systemd 常驻：本机操作面板 + 每日体检 | `install`/`status`/`uninstall`，`--apply` `--json` |
 | `uninstall` | 完整卸载：停服务、还原优化、删本工具自己的文件，并写明哪些不动 | `--apply` `--keep-config` `--json` |
 
-## 新机一条龙
+<details>
+<summary>展开查看全部子命令详细用法</summary>
 
-买了新 VPS，建议按这个顺序走。每一步先看计划，再决定要不要动手：
+### 体检与概览
 
-1. 如果是云主机，先跑 `tuxmend sg` 看安全组原则。准备放行 SSH 时，再用 `tuxmend sg --provider tencent --port 22 --source <你的公网IP>` 生成控制台步骤，并确认自己的 IP 能连上。
-2. `tuxmend init` 看初始化计划，确认后 `sudo tuxmend init --apply`。在 Debian/Ubuntu 和 RHEL 系上，这一步已经包含刷新软件源（apt）、安装安全更新、装基础工具、设时区和 NTP，并在确认 SSH 端口后启用防火墙。
-3. Arch 请自己执行 `pacman -Syu`，`init` 不会替你升级。其他发行版如果之后还想看剩余更新，或要做全部系统更新，再跑 `tuxmend update`，需要时加 `sudo tuxmend update --apply --all`。
-4. `tuxmend dns`、`tuxmend disk`、`tuxmend ports` 做专项体检。
-5. `tuxmend doctor` 看总评。要动手就 `sudo tuxmend doctor -i`，或打开 `sudo tuxmend web`。
-6. 机器多了再用 `tuxmend fleet`。
+#### `doctor` / `fix`
 
-## 命令说明
+```bash
+tuxmend doctor
+tuxmend doctor --json
+sudo tuxmend doctor -i
+sudo tuxmend fix
+```
 
-### `init` — 新机初始化
+- 不带参数的 `tuxmend doctor`、`--json`、以及非 TTY（脚本/cron/CI）始终只读、不交互。
+- `-i` / `--interactive` 或 `tuxmend fix` 进入交互循环：先体检，再按编号处理剩余红黄项。`s <编号>` 跳过，`r` 重新体检，`u` 显示或恢复已跳过项，`q` 退出。
+- 标了 `[可交互修复]` 的项会先出 dry-run 预览，再问 `确认执行？[y/N]`（默认 N）。更新可选「仅装安全更新 / 安装全部更新 / 取消」。
+- 标了 `[仅引导·防锁死]` 的项只给步骤，不自动改 SSH、防火墙、高危端口。
+- 非 root 只能预览。非交互终端运行 `-i`/`fix` 会退出，不会挂起。
+- `fix --json` 或 `doctor -i --json` 不会进入交互，只打印体检 JSON。
+
+#### `check` / `monitor` / `audit` / `disk`
+
+```bash
+tuxmend check
+tuxmend monitor --json
+tuxmend audit
+tuxmend disk
+tuxmend doctor --json
+```
+
+`audit` 会读取 `sshd_config` 及其 `Include` 文件。非 root 读不到防火墙状态时标为“未知/需 sudo”，不会把 unknown 当成已经开启。没有 systemd 时，失败服务检查会标明跳过。`disk` 只报告容量、inode、journal、软件源缓存、Docker 占用、大目录和 SMART，不删除文件。
+
+### 系统维护
+
+#### `init`
 
 ```bash
 tuxmend init
@@ -116,26 +186,12 @@ sudo tuxmend init --apply
 
 - Debian/Ubuntu：`apt-get update`，再走 `tuxmend update --apply` 安全门，然后安装 `curl wget vim htop git ufw fail2ban unattended-upgrades`。
 - RHEL/CentOS/Rocky：走 `update` 安全门，安装 `curl wget vim htop git firewalld fail2ban`。
-- Arch：不自动 `pacman -Syu`（防半升级），只提示你手动升级和装包。
+- Arch：不自动 `pacman -Syu`，只提示你手动升级和装包。
 - 时区设为 `Asia/Shanghai`，并打开 NTP。这两步走 `timedatectl`，没有 systemd 时会失败并停在该步。
 - 防火墙：apt 系会在装完 `ufw` 后再放行实际 SSH 端口并启用；dnf/yum 系对 `firewalld` 做同样的事先放行。确认不了 SSH 端口就拒绝启用。
 - SSH 加固只备份 `sshd_config`，不自动关密码登录。先确认密钥能登录，再自己改。
 
-### `clean` — 清理缓存和旧日志
-
-```bash
-tuxmend clean
-sudo tuxmend clean --apply
-```
-
-- 会做的：`apt-get clean` 或 `dnf/yum clean all`；本机有 `journalctl` 时再执行 `journalctl --vacuum-time=7d`。
-- 本机有 `docker` 且 daemon 可用时，预览里会额外列出可回收的构建缓存和悬空镜像。
-- 不会自动 `autoremove`（防误卸），想卸先自己跑 `apt-get -s autoremove` 看清单。
-- 不会清理 `~/.cache`（里面常有应用数据）。
-- 不会默认删 Docker 数据。只有显式 `--docker` 或面板单独确认，才执行 `docker builder prune` 和 `docker image prune`；不删正在使用的容器和卷。
-- `--apply` 需要 root。
-
-### `update` — 安全更新
+#### `update`
 
 ```bash
 tuxmend update
@@ -149,96 +205,38 @@ sudo tuxmend update --apply
 - dnf/yum：默认 `upgrade --security -y`；`--all` 才全量 `upgrade -y`。
 - `tuxmend update --auto on/off` 可开关定期自动安全补丁（`unattended-upgrades` / `dnf-automatic` / systemd timer），同样默认 dry-run。dnf/yum 需要 systemd；apt 在没装 `unattended-upgrades` 且没有 systemd 时无法开启。
 - Arch/pacman：永不自动升级，只提示你手动 `pacman -Syu`。
-- 永不自动重启。装完如果需要重启，由你挑业务低峰自己重启。
+- 永不自动重启。装完如果需要重启，由你选择业务低峰自行重启。
 
-### `dns` — DNS 体检和修复
-
-```bash
-tuxmend dns
-sudo tuxmend dns --apply
-sudo tuxmend dns --apply --servers 223.5.5.5,119.29.29.29
-```
-
-- 只接受公网 DNS；内网、回环、`100.64.0.0/10` 一律拒绝，避免改回 Tailscale 会吞掉的坑。
-- `--apply` 前会直测候选服务器，没响应就拒绝写入。
-- `systemd-resolved` 在跑时走 `resolvectl`；`resolv.conf` 是 NetworkManager 或其他软链时拒绝直改。没有 systemd 时，只要 `resolv.conf` 是普通文件，仍可检查和改写。
-- 改前备份，改后实测解析，失败自动回滚。
-
-### `doctor` / `fix` — 只读体检与交互式逐项修复
+#### `clean`
 
 ```bash
-tuxmend doctor
-tuxmend doctor --json
-sudo tuxmend doctor -i
-sudo tuxmend fix
+tuxmend clean
+sudo tuxmend clean --apply
 ```
 
-- 不带参数的 `tuxmend doctor`、`--json`、以及非 TTY（脚本/cron/CI）始终只读、不交互，不会卡住。
-- `-i` / `--interactive` 或 `tuxmend fix` 进入交互循环：先体检，再按编号处理剩余红黄项。`s <编号>` 跳过，`r` 重新体检，`u` 显示或恢复已跳过项，`q` 退出。
-- 标了 `[可交互修复]` 的项会先出 dry-run 预览，再问 `确认执行？[y/N]`（默认 N）。更新可选「仅装安全更新 / 安装全部更新 / 取消」。
-- 标了 `[仅引导·防锁死]` 的项只给步骤，不自动改 SSH、防火墙、高危端口。
-- 非 root 只能预览。非交互终端运行 `-i`/`fix` 会友好退出，不会挂起。
-- `fix --json` 或 `doctor -i --json` 不会进入交互，只打印体检 JSON。
+- 会做的：`apt-get clean` 或 `dnf/yum clean all`；本机有 `journalctl` 时再执行 `journalctl --vacuum-time=7d`。
+- 本机有 `docker` 且 daemon 可用时，预览里会额外列出可回收的构建缓存和悬空镜像。
+- 不会自动 `autoremove`。想卸先自己跑 `apt-get -s autoremove` 看清单。
+- 不会清理 `~/.cache`。
+- 不会默认删 Docker 数据。只有显式 `--docker` 或面板单独确认，才执行 `docker builder prune` 和 `docker image prune`；不删正在使用的容器和卷。
+- `--apply` 需要 root。
 
-### `web` — 安全可控操作面板
+#### `mirror`
 
 ```bash
-tuxmend web
-sudo tuxmend web
-tuxmend web --readonly
-tuxmend web --show-token
+tuxmend mirror test
+tuxmend mirror set tuna
+sudo tuxmend mirror set tuna --apply
 ```
 
-- 默认只监听 `127.0.0.1:8765`，不直接暴露到公网；远程看请走 SSH 隧道或 Tailscale 等内网通道。
-- 始终需要 token。未传 `--token` 时从本机 token 文件读取或自动生成：普通用户是 `~/.config/tuxmend/web.token`，root 是 `/var/lib/tuxmend/web.token`，权限 `0600`。token 不会写进 systemd unit 或命令行。`--show-token` 可再查看。
-- 顶部只有 5 个分类：体检与概览（默认）、系统维护、性能与基础、安全防护、运维扩展。
-- 体检与概览显示综合健康分、安全审计分、绿/黄/红计数，以及一键体检 / 一键清理 / 一键打安全补丁 / 一键加速优化。清单里可交互修复的项能点按钮走预览→确认→执行；也可点「暂不处理」跳过。任意分类里写操作成功后，分数和清单会立刻刷新。
-- 默认是带两步确认的操作面板：先预览 dry-run 计划，弹窗确认后才执行。可做清理、安全更新、全部更新、优化/还原、换源、时区/NTP/主机名、notify/fleet 表单、非核心自启服务开关、多机巡检。
-- 告警、多机都可以在面板里填表保存，不必手写 JSON。密钥只显示“已配置”。
-- 所有 POST 写接口都校验同源 Origin/Host 和 CSRF token，防止本机浏览器被恶意网页跨站触发。
-- `--readonly` 退回纯只读：写接口 405，页面隐藏操作按钮。
-- 非 root 可以预览，真正执行会提示改用 `sudo tuxmend web`。
-- SSH 关闭密码登录、防火墙重置等防锁死动作只给可复制命令，网页里不能一键执行。
-- 面板写操作会记到本机审计日志，页面可看最近记录。
-- 没有 systemd 时面板仍可手动启动；时区、NTP、自启服务这类依赖 systemd 的按钮会隐藏或提示不可用。
+- 内置官方源、清华 TUNA、中科大 USTC、阿里云、腾讯云。`test` 用标准库实测连通性和延迟，并给出推荐源。`status` 与 `test` 相同。
+- 只替换发行版官方主源。Docker / Nginx / NodeSource 等第三方源不动。
+- 兼容传统 `/etc/apt/sources.list`，以及 Ubuntu 24.04+ / Debian 的 DEB822 `ubuntu.sources` / `debian.sources`；RHEL/Rocky/Alma 只处理主 repo。
+- 切换前备份原文件并原子写入；切完立刻刷新索引（`apt-get update` / `dnf makecache`），失败自动回滚并返回非 0。
 
-### `fleet` — 多机巡检
+### 性能与基础
 
-```bash
-tuxmend fleet add --name bj-01 --host 1.2.3.4 --user root --identity ~/.ssh/id_ed25519
-tuxmend fleet list
-tuxmend fleet
-tuxmend fleet remove --name bj-01
-```
-
-- 默认动作是 `check`：逐台 SSH 巡检。远程有 `tuxmend` 就跑 `doctor --json`，否则退回基础信息。
-- 配置文件默认 `~/.config/tuxmend/fleet.json`，可用 `--config` 改路径。只存主机和密钥路径，不存密码。
-- `host`/`user`/`identity` 会做校验，拒绝把 SSH 选项塞进配置。IPv6 地址会按 `[addr]` 形式连接。
-
-### `ports` — 端口巡检
-
-```bash
-tuxmend ports
-tuxmend ports --scan 1.2.3.4 --ports 22,80,443 --i-own-it
-```
-
-- 本机部分看 `ss` 监听地址，标出绑在 `0.0.0.0` / 公网 IP 上的服务。缺少 `ss` 时会明确说查不到，而不是假装没有监听。
-- `--scan` 必须同时加 `--i-own-it`。单次最多 2048 个端口。
-- 只扫自己拥有或已获授权的机器。
-
-### `sg` — 云安全组引导
-
-```bash
-tuxmend sg
-tuxmend sg --provider tencent --port 22 --source 1.2.3.4
-```
-
-- `--provider` 支持 `aliyun` / `tencent` / `huawei` / `aws` / `oracle`，不填或认不出就走通用步骤。
-- 不带 `--port` 只打印通用原则；带了端口才给出该厂商控制台的逐步操作。
-- `--proto` 默认 `tcp`。SSH 不填 `--source` 时用来源占位 `<你的公网IP>/32`，并提醒不要对全网放行。
-- 只做引导，不登录云账号、不代改规则。
-
-### `optimize` — 可逆优化
+#### `optimize`
 
 ```bash
 tuxmend optimize
@@ -264,35 +262,24 @@ sudo tuxmend optimize --restore --apply
 - OpenVZ / LXC / Docker 等容器，以及 Btrfs 等不支持常规 swapfile 的根文件系统，会拒绝创建 Swap 并说明原因。还原和卸载只清理 tuxmend 自己创建、且带标记的 swapfile。
 - CPU 调速、透明大页、fstab noatime、内核参数大调这类因机而异的项不自动动。
 
-### `service` — 可选 systemd 常驻
+#### `tz` / `hostname`
 
 ```bash
-tuxmend service
-sudo tuxmend service install --apply
-sudo tuxmend service uninstall --apply
+tuxmend tz
+tuxmend tz set Asia/Shanghai
+sudo tuxmend tz set Asia/Shanghai --apply
+sudo tuxmend tz ntp on --apply
+tuxmend hostname
+tuxmend hostname set web-01
+sudo tuxmend hostname set web-01 --apply
 ```
 
-- 不装完全没问题，手动跑 `doctor` / `web` 即可。
-- 装上后是 `tuxmend-web.service`（只绑 `127.0.0.1:8765`，token 从 `/var/lib/tuxmend/web.token` 读取，不写进 unit）和 `tuxmend-doctor.timer`（每天体检一次，结果看 `journalctl -u tuxmend-doctor`）。
-- 单元带 `NoNewPrivileges` / `ProtectSystem=full` / `ProtectHome=read-only` 等硬化。
-- 已存在同名但非 tuxmend 管理的单元，或目标是符号链接，拒绝覆盖/删除。
-- 服务以 root 运行，只接受 root 拥有且路径安全的 `/usr/local/bin/tuxmend` 或 `/usr/bin/tuxmend`。
-- 没有 systemd 时会明确提示装不了。
+- 常用时区可直接选：`Asia/Shanghai`、`Asia/Tokyo`、`Asia/Hong_Kong`、`Asia/Singapore`、`UTC`、`America/Los_Angeles`、`Europe/London` 等。
+- 时区名和主机名都会校验，拒绝路径穿越和命令注入。主机名必须符合 RFC 1123。
+- 改时区和开关 NTP 走 `timedatectl`，需要 systemd。改主机名在没有 systemd 时会退回 `hostname` 命令。
+- 面板“基础设置”可以下拉选时区、开启 NTP、查看或修改主机名，同样先预览再确认。
 
-### `uninstall` — 完整卸载
-
-```bash
-tuxmend uninstall
-sudo tuxmend uninstall --apply
-sudo tuxmend uninstall --apply --keep-config
-```
-
-- 删：systemd 单元（先停用）、optimize 的 sysctl 文件并还原运行时原值、`/etc/systemd/journald.conf.d/99-tuxmend.conf`、停用 optimize 打开的 fstrim、tuxmend 创建且带 `# tuxmend-swap` 标记的 swapfile、`/usr/local/bin/tuxmend`、`~/.config/tuxmend`（含 sudo 原用户那份）、`/var/lib/tuxmend`、日志。
-- 不动：`.bak-*` 备份、init 装的软件包、防火墙/DNS/时区等已生效改动、git clone 的源码目录、其他用户的配置。
-- 二进制里没有 tuxmend 标记、或单元/文件不是 tuxmend 管理的，拒绝删。
-- `--keep-config` 保留 `~/.config/tuxmend`。
-
-### `startup` — 开机自启
+#### `startup`
 
 ```bash
 tuxmend startup
@@ -305,7 +292,22 @@ sudo tuxmend startup enable cups.service --apply
 - `ssh`/`sshd`/`networking`/`systemd-networkd`/`NetworkManager`/`ufw`/`firewalld`/`systemd-journald` 等核心服务禁止禁用。
 - 默认 dry-run。非 systemd 环境只提示，不崩溃。
 
-### `logins` — 登录与暴破检测
+### 安全防护
+
+#### `dns`
+
+```bash
+tuxmend dns
+sudo tuxmend dns --apply
+sudo tuxmend dns --apply --servers 223.5.5.5,119.29.29.29
+```
+
+- 只接受公网 DNS；内网、回环、`100.64.0.0/10` 一律拒绝。
+- `--apply` 前会直测候选服务器，没响应就拒绝写入。
+- `systemd-resolved` 在跑时走 `resolvectl`；`resolv.conf` 是 NetworkManager 或其他软链时拒绝直改。没有 systemd 时，只要 `resolv.conf` 是普通文件，仍可检查和改写。
+- 改前备份，改后实测解析，失败自动回滚。
+
+#### `logins`
 
 ```bash
 tuxmend logins
@@ -315,7 +317,67 @@ tuxmend doctor
 - 只读读取 `journalctl`、`/var/log/auth.log`、`/var/log/secure`、`last`，缺哪个就跳过哪个。
 - 汇总成功登录 IP、需核对的公网 IP、高频 SSH 失败来源。结果也会出现在 `audit` / `doctor` 和 Web 面板。
 
-### `notify` — 告警推送
+#### `ports`
+
+```bash
+tuxmend ports
+tuxmend ports --scan 1.2.3.4 --ports 22,80,443 --i-own-it
+```
+
+- 本机部分看 `ss` 监听地址，标出绑在 `0.0.0.0` / 公网 IP 上的服务。缺少 `ss` 时会明确说查不到，而不是假装没有监听。
+- `--scan` 必须同时加 `--i-own-it`。单次最多 2048 个端口。
+- 只扫自己拥有或已获授权的机器。
+
+#### `sg`
+
+```bash
+tuxmend sg
+tuxmend sg --provider tencent --port 22 --source 1.2.3.4
+```
+
+- `--provider` 支持 `aliyun` / `tencent` / `huawei` / `aws` / `oracle`，不填或认不出就走通用步骤。
+- 不带 `--port` 只打印通用原则；带了端口才给出该厂商控制台的逐步操作。
+- `--proto` 默认 `tcp`。SSH 不填 `--source` 时用来源占位 `<你的公网IP>/32`，并提醒不要对全网放行。
+- 只做引导，不登录云账号、不代改规则。
+
+### 运维扩展
+
+#### `web`
+
+```bash
+tuxmend web
+sudo tuxmend web
+tuxmend web --readonly
+tuxmend web --show-token
+```
+
+- 默认只监听 `127.0.0.1:8765`。远程查看请走 SSH 隧道或 Tailscale 等内网通道。
+- 始终需要 token。未传 `--token` 时从本机 token 文件读取或自动生成：普通用户是 `~/.config/tuxmend/web.token`，root 是 `/var/lib/tuxmend/web.token`，权限 `0600`。token 不会写进 systemd unit 或命令行。`--show-token` 可再查看。
+- 顶部只有 5 个分类：体检与概览（默认）、系统维护、性能与基础、安全防护、运维扩展。
+- 体检与概览显示综合健康分、安全审计分、绿/黄/红计数，以及一键体检 / 一键清理 / 一键打安全补丁 / 一键加速优化。清单里可交互修复的项能点按钮走预览→确认→执行；也可点「暂不处理」跳过。任意分类里写操作成功后，分数和清单会立刻刷新。
+- 默认是带两步确认的操作面板：先预览 dry-run 计划，弹窗确认后才执行。可做清理、安全更新、全部更新、优化/还原、换源、时区/NTP/主机名、notify/fleet 表单、非核心自启服务开关、多机巡检。
+- 告警、多机都可以在面板里填表保存。密钥只显示“已配置”。
+- 所有 POST 写接口都校验同源 Origin/Host 和 CSRF token。
+- `--readonly` 退回纯只读：写接口 405，页面隐藏操作按钮。
+- 非 root 可以预览，真正执行会提示改用 `sudo tuxmend web`。
+- SSH 关闭密码登录、防火墙重置等防锁死动作只给可复制命令，网页里不能一键执行。
+- 面板写操作会记到本机审计日志，页面可看最近记录。
+- 没有 systemd 时面板仍可手动启动；时区、NTP、自启服务这类依赖 systemd 的按钮会隐藏或提示不可用。
+
+#### `fleet`
+
+```bash
+tuxmend fleet add --name bj-01 --host 1.2.3.4 --user root --identity ~/.ssh/id_ed25519
+tuxmend fleet list
+tuxmend fleet
+tuxmend fleet remove --name bj-01
+```
+
+- 默认动作是 `check`：逐台 SSH 巡检。远程有 `tuxmend` 就跑 `doctor --json`，否则退回基础信息。
+- 配置文件默认 `~/.config/tuxmend/fleet.json`，可用 `--config` 改路径。只存主机和密钥路径，不存密码。
+- `host`/`user`/`identity` 会做校验，拒绝把 SSH 选项塞进配置。IPv6 地址会按 `[addr]` 形式连接。
+
+#### `notify`
 
 ```bash
 tuxmend notify set --webhook https://example.com/hook
@@ -331,68 +393,50 @@ tuxmend check --notify
 - `doctor --notify` / `check --notify` 在发现红灯时推送摘要。
 - `notify show --json` 和 `notify test --json` 输出 JSON；`notify set` 写入后只打印确认信息。
 
-### `mirror` — 测速换源
+#### `service`
 
 ```bash
-tuxmend mirror test
-tuxmend mirror set tuna
-sudo tuxmend mirror set tuna --apply
+tuxmend service
+sudo tuxmend service install --apply
+sudo tuxmend service uninstall --apply
 ```
 
-- 内置官方源、清华 TUNA、中科大 USTC、阿里云、腾讯云。`test` 用标准库实测连通性和延迟，并给出推荐源。`status` 与 `test` 相同。
-- 只替换发行版官方主源。Docker / Nginx / NodeSource 等第三方源不动。
-- 兼容传统 `/etc/apt/sources.list`，以及 Ubuntu 24.04+ / Debian 的 DEB822 `ubuntu.sources` / `debian.sources`；RHEL/Rocky/Alma 只处理主 repo。
-- 切换前备份原文件并原子写入；切完立刻刷新索引（`apt-get update` / `dnf makecache`），失败自动回滚并返回非 0。
+- 不装完全可以，手动跑 `doctor` / `web` 即可。
+- 装上后是 `tuxmend-web.service`（只绑 `127.0.0.1:8765`，token 从 `/var/lib/tuxmend/web.token` 读取，不写进 unit）和 `tuxmend-doctor.timer`（每天体检一次，结果看 `journalctl -u tuxmend-doctor`）。
+- 单元带 `NoNewPrivileges` / `ProtectSystem=full` / `ProtectHome=read-only` 等硬化。
+- 已存在同名但非 tuxmend 管理的单元，或目标是符号链接，拒绝覆盖/删除。
+- 服务以 root 运行，只接受 root 拥有且路径安全的 `/usr/local/bin/tuxmend` 或 `/usr/bin/tuxmend`。
+- 没有 systemd 时会明确提示装不了。
 
-### `tz` / `hostname` — 基础设置
+#### `uninstall`
 
 ```bash
-tuxmend tz
-tuxmend tz set Asia/Shanghai
-sudo tuxmend tz set Asia/Shanghai --apply
-sudo tuxmend tz ntp on --apply
-tuxmend hostname
-tuxmend hostname set web-01
-sudo tuxmend hostname set web-01 --apply
+tuxmend uninstall
+sudo tuxmend uninstall --apply
+sudo tuxmend uninstall --apply --keep-config
 ```
 
-- 常用时区可直接选：`Asia/Shanghai`、`Asia/Tokyo`、`Asia/Hong_Kong`、`Asia/Singapore`、`UTC`、`America/Los_Angeles`、`Europe/London` 等。
-- 时区名和主机名都会校验，拒绝路径穿越和命令注入。主机名必须符合 RFC 1123。
-- 改时区和开关 NTP 走 `timedatectl`，需要 systemd。改主机名在没有 systemd 时会退回 `hostname` 命令。
-- 面板“基础设置”卡片可以下拉选时区、一键开 NTP、查看/修改主机名，同样先预览再确认。
+- 删：systemd 单元（先停用）、optimize 的 sysctl 文件并还原运行时原值、`/etc/systemd/journald.conf.d/99-tuxmend.conf`、停用 optimize 打开的 fstrim、tuxmend 创建且带 `# tuxmend-swap` 标记的 swapfile、`/usr/local/bin/tuxmend`、`~/.config/tuxmend`（含 sudo 原用户那份）、`/var/lib/tuxmend`、日志。
+- 不动：`.bak-*` 备份、init 装的软件包、防火墙/DNS/时区等已生效改动、git clone 的源码目录、其他用户的配置。
+- 二进制里没有 tuxmend 标记、或单元/文件不是 tuxmend 管理的，拒绝删。
+- `--keep-config` 保留 `~/.config/tuxmend`。
+- 用户安装到 `~/.local/bin/tuxmend` 或自定义目录时，卸载命令不会删除那份二进制，需要自行移除。
 
-### 其他只读命令
+</details>
 
-```bash
-tuxmend check
-tuxmend monitor --json
-tuxmend audit
-tuxmend disk
-tuxmend doctor --json
-```
+## 安全设计
 
-`audit` 会读取 `sshd_config` 及其 `Include` 文件；非 root 读不到防火墙状态时标为“未知/需 sudo”，不会把 unknown 当成已经开启。没有 systemd 时，失败服务检查会标明跳过。
+tuxmend 按下面这些默认边界工作。完整范围见本节后半的声明。
 
-## 安全原则
+- **默认 dry-run。** 会改系统的命令先打印计划，确认后再加 `--apply`。Web 面板写操作必须两步确认。
+- **原子写入与时间戳备份。** 改 `sshd_config`、`resolv.conf`、软件源和 optimize 持久化文件前，会留下 `.bak-YYYYMMDDHHMMSS` 备份；关键文件用同目录临时文件再替换写入。
+- **SSH / 防火墙防锁死。** SSH 密码登录不会被自动关掉。启用 ufw/firewalld 前必须先放行探测到的 SSH 端口；探测不到就拒绝启用。即便如此，仍请保留云厂商控制台或 VNC。
+- **本机面板。** `web` 默认绑定 `127.0.0.1:8765`，始终校验 token。所有 POST 写接口检查同源 Origin/Host 和 CSRF token。需要纯只读时加 `--readonly`。
+- **更新策略。** 默认只装安全更新；全部更新需显式 `--all`。永不自动重启。
+- **数据留在本机。** 巡检结果、面板数据和 `fleet` 清单只存在本机。`fleet` 只用你自己的 SSH 密钥连接你自己的机器。
+- **扫描与安全组。** `ports --scan` 只能用于你拥有或已获明确授权的机器。`sg` 只打印阿里云 / 腾讯云 / 华为云 / AWS / Oracle 的控制台步骤，不登录云账号、不代改规则。不要把 SSH、MySQL、Redis 等端口对 `0.0.0.0/0` 放行。
 
-日常使用记住这几条就够了，完整边界见上方重要声明：
-
-- 会改系统的命令先看 dry-run 计划，确认后再加 `--apply`。
-- 动 `sshd_config`、`resolv.conf`、optimize 持久化文件前会自动留下带时间戳的备份。
-- SSH 密码登录不会被自动关掉。启用防火墙前必须先放行实际 SSH 端口。
-- `web` 默认绑 `127.0.0.1:8765`，始终要 token。写动作必须两步确认；需要纯只读时加 `--readonly`。
-- 默认只装安全更新；全部更新需显式 `--all`。永不自动重启。
-- 只用 Python 3 标准库，拷过去就能跑。
-
-## 定时巡检
-
-每天 9 点把报告追加到日志：
-
-```cron
-0 9 * * * /usr/local/bin/tuxmend check >> /var/log/tuxmend.log 2>&1
-```
-
-也可以装可选的 systemd timer：`sudo tuxmend service install --apply`。
+**范围与免责声明。** tuxmend 用于初始化、巡检和加固辅助，不是杀毒软件，也不替代备份、EDR 或正规运维。评分只说明已执行的检查没有发现明显问题。本项目以 MIT 协议开源，按「现状」提供，无任何担保。因使用本工具造成的锁死、数据丢失或服务中断，作者不承担责任。详见 [LICENSE](LICENSE)。
 
 ## 常见问题
 
@@ -406,18 +450,21 @@ tuxmend doctor --json
 这是预期行为。用启动时打印的 token，或 `tuxmend web --show-token`。不要把带 token 的链接发到公网。
 
 **面板上点了修复却提示要 root？**  
-这是预期行为。普通用户只能预览计划，真正执行请 `sudo tuxmend web`。
+普通用户只能预览计划，真正执行请 `sudo tuxmend web`。
 
-**Arch 为什么不帮我升级？**  
+**Arch 为什么不帮忙升级？**  
 滚动发行版只同步不升级会造成半升级。`update --apply` 在 pacman 上会直接拒绝。
 
 **没有 systemd 能用吗？**  
-能用大部分功能。核心体检，以及 `clean`、`update`、`mirror`、`dns`、`disk`、`ports`、`web`，在没有 systemd 的环境里也能跑。依赖 systemd 的功能会检测环境并跳过或明确拒绝：`service` 装不了单元，`startup` 列不出开机服务，`tz set` / `tz ntp` 需要 `timedatectl`，`update --auto` 在 dnf/yum 上需要 systemd timer，`optimize` 会跳过 `fstrim.timer` 和 journald 上限。容器或 WSL 里常见这种情况。
+大部分功能可用。核心体检，以及 `clean`、`update`、`mirror`、`dns`、`disk`、`ports`、`web`，在没有 systemd 的环境里也能跑。依赖 systemd 的功能会检测环境并跳过或明确拒绝：`service` 装不了单元，`startup` 列不出开机服务，`tz set` / `tz ntp` 需要 `timedatectl`，`update --auto` 在 dnf/yum 上需要 systemd timer，`optimize` 会跳过 `fstrim.timer` 和 journald 上限。容器或 WSL 里常见这种情况。
 
 **会不会把我锁在门外？**  
 SSH 密码登录不会被自动关掉。启用 ufw/firewalld 前会先放行探测到的 SSH 端口；探测不到就拒绝启用。即便如此，也请留好云厂商控制台或 VNC。
 
-## 支持
+**用户安装后为什么找不到 `tuxmend`？**  
+非 root 安装会写到 `~/.local/bin/tuxmend`。如果该目录不在 `PATH` 里，按安装结束时的提示把它加进去。
+
+## 支持平台
 
 - Debian / Ubuntu（apt）
 - RHEL / CentOS / Rocky（dnf/yum）
@@ -425,8 +472,8 @@ SSH 密码登录不会被自动关掉。启用 ufw/firewalld 前会先放行探�
 - 防火墙识别 ufw / firewalld / nftables / iptables
 - 需要 Python 3，无第三方依赖
 
-非 root、缺少 `ss`/`ufw`、或机器没跑 systemd 时，相关检查会标明“查不到/需 sudo/跳过”，不会假装一切正常。
+非 root、缺少 `ss`/`ufw`、或机器没跑 systemd 时，相关检查会标明“查不到/需 sudo/跳过”，不会把未完成的检查写成正常。
 
 ## License
 
-MIT。按「现状」提供，无任何担保，详见上方重要声明和 [LICENSE](LICENSE)。
+MIT。按「现状」提供，无任何担保。详见 [安全设计](#安全设计) 和 [LICENSE](LICENSE)。

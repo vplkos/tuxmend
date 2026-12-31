@@ -5061,8 +5061,32 @@ _WEB_USER_ACTIONS = {
 }
 _WEB_CSP = ("default-src 'none'; style-src 'unsafe-inline'; "
             "script-src 'unsafe-inline'; connect-src 'self'; "
-            "img-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
+            "img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; "
             "form-action 'none'")
+_LOGO_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">\n'
+    "  <defs>\n"
+    '    <linearGradient id="bgA" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">\n'
+    '      <stop offset="0%" stop-color="#1E293B"/>\n'
+    '      <stop offset="100%" stop-color="#0F172A"/>\n'
+    "    </linearGradient>\n"
+    '    <linearGradient id="accentA" x1="34" y1="42" x2="96" y2="88" gradientUnits="userSpaceOnUse">\n'
+    '      <stop offset="0%" stop-color="#34D399"/>\n'
+    '      <stop offset="100%" stop-color="#10B981"/>\n'
+    "    </linearGradient>\n"
+    "  </defs>\n"
+    '  <path d="M64 10L110 26V60C110 89.5 90.5 109.5 64 118C37.5 109.5 18 89.5 18 60V26L64 10Z" fill="url(#bgA)" stroke="#334155" stroke-width="3"/>\n'
+    '  <path d="M64 16L104 30V59.5C104 85.5 87 103.5 64 111.5C41 103.5 24 85.5 24 59.5V30L64 16Z" stroke="#475569" stroke-opacity="0.35" stroke-width="1.5"/>\n'
+    '  <path d="M40 48L57 63L40 78" stroke="url(#accentA)" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round"/>\n'
+    '  <path d="M64 76L73 84L90 61" stroke="#F8FAFC" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>\n'
+    "</svg>\n"
+)
+_LOGO_FAVICON_HREF = "data:image/svg+xml," + urllib.parse.quote(_LOGO_SVG, safe="")
+_LOGO_HEADER_SVG = _LOGO_SVG.replace(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">',
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="28" height="28" fill="none" aria-hidden="true">',
+    1,
+)
 _WEB_MAX_BODY = 65536
 _WEB_CONFIRM_TTL = 120
 
@@ -5412,7 +5436,8 @@ _WEB_CSS = """
 *{box-sizing:border-box}
 body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text)}
 .wrap{max-width:1040px;margin:0 auto;padding:20px 16px 40px}
-h1{font-size:22px;margin:0 0 4px}
+h1{font-size:22px;margin:0 0 4px;display:flex;align-items:center;gap:10px}
+h1 svg{flex:none;display:block}
 .sub,.muted{color:var(--muted);font-size:13px}
 .tabs{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}
 .tabs button,.btn{background:var(--btn);color:var(--btntext);border:none;border-radius:8px;padding:8px 12px;font-size:13px;cursor:pointer}
@@ -5852,12 +5877,13 @@ def _web_render_home(doc, mon, ports, session=None):
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="tuxmend-csrf" content="{csrf}">
+<link rel="icon" type="image/svg+xml" href="{_LOGO_FAVICON_HREF}">
 <title>tuxmend 安全操作面板</title>
 <style>{_WEB_CSS}</style>
 </head>
 <body data-readonly="{readonly}" data-root="{is_root}">
 <div class="wrap">
-<h1>tuxmend 安全操作面板</h1>
+<h1>{_LOGO_HEADER_SVG}tuxmend 安全操作面板</h1>
 <div class="sub">{esc(mon.get("host"))} · {esc(mon.get("os"))} · 默认只监听本机，写操作需两步确认</div>
 {readonly_banner}{root_banner}
 <div class="tabs">

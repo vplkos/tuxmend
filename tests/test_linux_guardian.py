@@ -1581,3 +1581,42 @@ def test_interactive_opening_copy(monkeypatch, capsys):
     assert rc == 0
     assert "不带参数的 tuxmend doctor 仍然只读" in out
     assert "plain 的 tuxmend doctor" not in out
+
+
+def test_logo_svg_and_web_panel_branding():
+    import xml.etree.ElementTree as ET
+
+    root = Path(__file__).resolve().parent.parent
+    logo = root / "docs" / "logo.svg"
+    tree = ET.parse(logo)
+    assert tree.getroot().tag.endswith("svg")
+    assert logo.read_text(encoding="utf-8") == lg._LOGO_SVG
+
+    html = lg._web_render_home(
+        {"level": "green", "score": 100, "audit_score": 100, "grade": "A",
+         "conclusion": "ok", "counts": {"green": 1, "yellow": 0, "red": 0},
+         "checks": [], "time": "now"},
+        {"host": "h", "os": "os", "kernel": "k", "load": {},
+         "memory": {}, "disks": []},
+        [],
+    )
+    assert 'rel="icon"' in html
+    assert "data:image/svg+xml" in html
+    assert 'type="image/svg+xml"' in html
+    assert "<svg" in html
+    assert 'width="28"' in html and 'height="28"' in html
+    assert "tuxmend 安全操作面板" in html
+    assert "img-src 'self' data:" in lg._WEB_CSP
+    assert "gap:10px" in html.replace(" ", "")
+
+
+def test_install_sh_syntax():
+    import subprocess
+
+    script = Path(__file__).resolve().parent.parent / "install.sh"
+    assert script.is_file()
+    result = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    text = script.read_text(encoding="utf-8")
+    assert text.startswith("#!/usr/bin/env sh\n")
+    assert "set -eu" in text
