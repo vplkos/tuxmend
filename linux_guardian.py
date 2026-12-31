@@ -1806,7 +1806,7 @@ def _doctor_from_audit(a, checks):
 
 
 def doctor(update=None, dns=None, disk=None, monitor_data=None, audit_data=None):
-    """一键体检：汇总成傻瓜版红黄绿 + 每条可复制修复命令 + 总分。
+    """一键体检：汇总成扎啤版红黄绿 + 每条可复制修复命令 + 总分。
 
     update/dns/disk 传对应模块的 dict（约定见本节顶部注释）；
     monitor_data/audit_data 不传则调用主文件 monitor()/audit()，
@@ -1869,7 +1869,7 @@ def print_doctor(r):
 
 # ================= ports / sg / fleet：端口体检 + 安全组引导 + 多机巡检 =================
 # 零依赖（仅标准库）。ports 只读（本地 ss + 可选 TCP connect 扫描，只扫自己的机器）；
-# sg 只给网页控制台开端口的傻瓜步骤，不调用任何云厂商 API、不碰凭据；
+# sg 只给网页控制台开端口的扎啤步骤，不调用任何云厂商 API、不碰凭据；
 # fleet 用系统 ssh 密钥登录（BatchMode，不存密码、不交互输密码），只读巡检。
 import concurrent.futures
 import ipaddress
@@ -2223,7 +2223,7 @@ def _sg_source(port, source):
 
 
 def sg_guide(provider, port, proto="tcp", source=None):
-    """安全组开端口傻瓜引导：返回 {provider, provider_name, port, proto, source,
+    """安全组开端口扎啤引导：返回 {provider, provider_name, port, proto, source,
     steps, warnings, verify_cmd}。只给网页控制台步骤，不调 API、不碰凭据。
     provider: aliyun/tencent/huawei/aws/oracle/generic（认不出按 generic 并提醒）；
     source 不填时 SSH 给限源占位、其余给 0.0.0.0/0 并警告最小权限。"""
@@ -3160,7 +3160,7 @@ def print_audit(a):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="tuxmend", allow_abbrev=False,
-                                     description="tuxmend Linux 安全管家：傻瓜也能安全用 Linux")
+                                     description="tuxmend Linux 安全管家：扎啤也能安全用 Linux")
     parser.add_argument("--version", action="version", version=VERSION)
     sub = parser.add_subparsers(dest="cmd", required=True)
     for name, help_text in (("init", "新机初始化（默认只出计划）"),
