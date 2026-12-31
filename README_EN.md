@@ -34,15 +34,15 @@ tuxmend doctor
 
 ## What it looks like
 
-**Web operations panel** (`tuxmend web`): two-step confirmation by default, or `--readonly` for a view-only mode. The screenshot below is from the earlier read-only UI.
+**Web operations panel** (`tuxmend web`): v0.6.0 adds one-click checkup, clean, security patches, and optimize actions, with two-step confirmation by default—preview the dry-run plan, then confirm before applying. Pass `--readonly` for a view-only mode.
 
-![tuxmend read-only web panel](docs/web-panel.svg)
+![tuxmend v0.6.0 operations panel](docs/web-panel.svg)
 
-**One-shot terminal checkup** (`tuxmend doctor`): red/yellow/green results, a score, and suggested next commands.
+**One-shot terminal checkup** (`tuxmend doctor`): overall health score, security audit score, red/yellow/green results, login and brute-force findings, update and reboot reminders, and copyable next commands.
 
 ![tuxmend doctor checkup](docs/doctor.svg)
 
-> Both screenshots come from a real machine: memory was exhausted, 163 security updates were pending, and SSH password login was still enabled. tuxmend puts those hidden problems in front of you and tells you what to type next.
+> Both figures follow the v0.6.0 panel layout and doctor output. The example VPS has exhausted memory, 163 pending security updates, SSH password login still enabled, and brute-force sources. tuxmend puts those hidden problems in front of you and tells you what to type next.
 
 ---
 
