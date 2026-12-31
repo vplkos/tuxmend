@@ -1320,7 +1320,10 @@ def print_update(r):
     c = r["check"]
     print(f"包管理器 {c['pkg_manager'] or '未找到'}  运行内核 {c['kernel_running']}")
     if c["pending_updates"] is None:
-        print("待更新 未知（查不到）")
+        if c.get("apt_lists_ready") is False:
+            print("待更新 未知（软件源索引为空，请先执行 apt update）")
+        else:
+            print("待更新 未知（查不到）")
     else:
         line = f"待更新 {c['pending_updates']} 个"
         if c["security_updates"] is not None:
@@ -4731,19 +4734,30 @@ def _web_safe_actions_for_check(check):
     name = str((check or {}).get("name") or "")
     level = (check or {}).get("level")
     detail = str((check or {}).get("detail") or "")
+    systemd_ok = bool(_systemd_running())
+    apt_unknown = ("软件源索引为空" in detail or "尚未更新缓存" in detail
+                   or "待更新 未知" in detail)
     if name == "系统更新" and level != "green":
+        if apt_unknown:
+            return None
         if "自动安全更新未开启" in detail and "待更新" not in detail.split("；")[0]:
-            return "auto_update_on"
+            return "auto_update_on" if systemd_ok else None
         return "update"
     if name == "磁盘" and level != "green":
         return "clean"
     if name == "时间同步" and level != "green":
+        if (not systemd_ok) or "未运行 systemd" in detail or "D-Bus" in detail:
+            return None
         return "ntp_on"
     if name == "其他安全巡检" and "自动安全更新" in detail:
-        return "auto_update_on"
+        return "auto_update_on" if systemd_ok else None
     if name == "系统优化" and level != "green":
         return "optimize"
     return None
+
+
+def _fmt_pending_count(value):
+    return "未知" if value is None else str(value)
 
 
 def _plain_preview(title, lines, warning=None):
@@ -4799,9 +4813,14 @@ def _web_preview_action(action, params=None):
     if action == "update":
         plan = do_update(apply=False)
         check = plan.get("check") or {}
-        lines = [f"待更新 {check.get('pending_updates')} 个，其中安全更新 {check.get('security_updates')} 个",
-                 "待更新包：" + ", ".join((check.get("pending_packages") or [])[:15] or ["无"]),
-                 "只装安全补丁，不会自动重启机器"]
+        if check.get("pending_updates") is None or check.get("apt_lists_ready") is False:
+            lines = ["未知（软件源索引为空，请先执行 apt update）",
+                     "索引刷新前不能判断有多少安全补丁"]
+        else:
+            lines = [f"待更新 {_fmt_pending_count(check.get('pending_updates'))} 个，"
+                     f"其中安全更新 {_fmt_pending_count(check.get('security_updates'))} 个",
+                     "待更新包：" + (", ".join((check.get("pending_packages") or [])[:15]) or "无"),
+                     "只装安全补丁，不会自动重启机器"]
         return {"action": action, "title": "一键打安全补丁",
                 "plan": plan, "needs_root": True,
                 "plain": _plain_preview("准备安装安全补丁。", lines, plan.get("hint")),
@@ -4809,9 +4828,13 @@ def _web_preview_action(action, params=None):
     if action == "update_all":
         plan = do_update(apply=False, upgrade_all=True)
         check = plan.get("check") or {}
-        lines = [f"将安装全部待更新包，约 {check.get('pending_updates')} 个",
-                 "部分服务可能会短暂重启",
-                 "机器本身不会被自动重启"]
+        if check.get("pending_updates") is None or check.get("apt_lists_ready") is False:
+            lines = ["未知（软件源索引为空，请先执行 apt update）",
+                     "索引刷新前不能做全部系统更新"]
+        else:
+            lines = [f"将安装全部待更新包，约 {_fmt_pending_count(check.get('pending_updates'))} 个",
+                     "部分服务可能会短暂重启",
+                     "机器本身不会被自动重启"]
         return {"action": action, "title": "全部系统更新",
                 "plan": plan, "needs_root": True,
                 "plain": _plain_preview("这是次级选项：全部系统更新。", lines,
@@ -4990,6 +5013,7 @@ h1{font-size:22px;margin:0 0 4px}
 .green{color:#1a9e4b}.yellow{color:#d99400}.red{color:#d92d20}
 ul.checks{list-style:none;margin:0;padding:0}
 ul.checks li{padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
+ul.checks li .btn, ul.checks li button{margin-left:8px;vertical-align:middle}
 code{display:block;margin-top:4px;background:var(--bg);border-radius:6px;padding:6px 8px;font-size:12px;white-space:pre-wrap;word-break:break-all}
 .row{display:flex;justify-content:space-between;gap:8px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
 .banner{padding:10px 12px;border-radius:8px;background:#fff4d6;color:#6a4b00;margin:10px 0}
@@ -5004,6 +5028,8 @@ body[data-readonly="1"] .ops, body[data-readonly="1"] [data-action]{display:none
 .quick button{padding:16px 12px;font-size:16px;font-weight:700;border-radius:12px}
 label{display:block;font-size:13px;margin:8px 0 4px;color:var(--muted)}
 input,select{width:100%;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text)}
+input[type=checkbox]{width:auto;padding:0;margin:0 6px 0 0;vertical-align:middle;flex:none}
+label.inline,.opt-card label{display:inline-flex;align-items:center;justify-content:flex-start;gap:6px;margin:8px 0 0;color:var(--text);width:auto}
 .opt-card{border:1px solid var(--line);border-radius:10px;padding:10px;margin:8px 0}
 """
 
@@ -5114,8 +5140,10 @@ _WEB_JS = r"""
         var li = el('li');
         li.appendChild(el('strong', null, ch.name || ''));
         li.appendChild(document.createTextNode('：' + (ch.detail || '')));
+        var aptHint = /软件源索引为空|尚未更新缓存/.test(ch.detail || '');
+        if (aptHint) li.appendChild(el('span', 'muted', ' 需先 apt update'));
         var lockout = /SSH|防火墙/.test(ch.name || '');
-        if (ch.fix_cmd && (readonly || lockout || !ch.web_action)) li.appendChild(el('code', null, ch.fix_cmd));
+        if (ch.fix_cmd && (readonly || lockout || !ch.web_action || aptHint)) li.appendChild(el('code', null, ch.fix_cmd));
         if (!readonly && ch.web_action){
           var labels = {clean:'预览并清理', update:'预览并打安全补丁', optimize:'预览并优化',
                         ntp_on:'预览并开启 NTP', auto_update_on:'预览并开启自动更新',
@@ -5133,15 +5161,32 @@ _WEB_JS = r"""
     }).catch(function(){});
     api('/api/update').then(function(d){
       var c = d.check || {};
-      document.getElementById('update-sum').textContent =
-        '待更新 ' + (c.pending_updates == null ? '?' : c.pending_updates) +
-        '，安全更新 ' + (c.security_updates == null ? '?' : c.security_updates) +
-        '，重启 ' + ((c.reboot && c.reboot.required) ? '需要' : '不需要');
+      var unknown = c.pending_updates == null || c.security_updates == null || c.apt_lists_ready === false;
+      document.getElementById('update-sum').textContent = unknown
+        ? '未知（软件源索引为空，请先执行 apt update）'
+        : ('待更新 ' + c.pending_updates + '，安全更新 ' + c.security_updates +
+           '，重启 ' + ((c.reboot && c.reboot.required) ? '需要' : '不需要'));
     }).catch(function(){});
     api('/api/optimize').then(function(d){
       fillList('optimize-items', (d.report && d.report.items) || [], function(it){
         var div = el('div', 'opt-card');
-        var title = (it.name||'') + '  当前 ' + (it.current==null?'?':it.current) + ' → 目标 ' + (it.recommended||'-');
+        var title = it.name || '';
+        var rec = it.recommended;
+        var detail = String(it.detail || '') + ' ' + String(rec || '');
+        var already = it.status === 'ok' && (detail.indexOf('已达标') >= 0 || detail.indexOf('保持原值') >= 0 || detail.indexOf('够用') >= 0 || detail.indexOf('已较低') >= 0);
+        if (!it.id || it.status === 'info'){
+          title = it.name || '';
+        } else if (already){
+          title += '  已达标，保持原值不变';
+        } else if (it.current == null && (rec == null || rec === '' || rec === '-')){
+          title += '  当前未设置';
+        } else if (it.current == null){
+          title += '  当前未设置 → 目标 ' + rec;
+        } else if (rec == null || rec === '' || rec === '-'){
+          title += '  当前 ' + it.current;
+        } else {
+          title += '  当前 ' + it.current + ' → 目标 ' + rec;
+        }
         div.appendChild(el('strong', null, title));
         div.appendChild(el('div', 'muted', it.plain || it.detail || ''));
         if (!readonly && it.id && it.status === 'suggest'){
@@ -5149,7 +5194,7 @@ _WEB_JS = r"""
           var ck = document.createElement('input');
           ck.type = 'checkbox'; ck.className = 'opt-pick'; ck.value = it.id; ck.checked = true;
           lab.appendChild(ck);
-          lab.appendChild(document.createTextNode(' 应用这一项'));
+          lab.appendChild(document.createTextNode('应用这一项'));
           div.appendChild(lab);
         }
         return div;
@@ -5214,9 +5259,19 @@ _WEB_JS = r"""
     api('/api/update').then(function(d){
       var c = d.check || {};
       var pkgs = document.getElementById('update-pkgs');
-      if (pkgs) pkgs.textContent = '待更新包：' + ((c.pending_packages||[]).slice(0,20).join(', ') || '无');
+      if (pkgs){
+        if (c.pending_updates == null || c.apt_lists_ready === false){
+          pkgs.textContent = '';
+        } else {
+          pkgs.textContent = '待更新包：' + ((c.pending_packages||[]).slice(0,20).join(', ') || '无');
+        }
+      }
       var au = document.getElementById('auto-update-sum');
       if (au) au.textContent = ((c.auto_update||{}).detail) || '';
+      var unknown = c.pending_updates == null || c.apt_lists_ready === false;
+      document.querySelectorAll('[data-panel="update"] [data-action="update"], [data-panel="update"] [data-action="update_all"]').forEach(function(btn){
+        btn.style.display = unknown ? 'none' : '';
+      });
     }).catch(function(){});
     api('/api/clean').then(function(d){
       var dk = document.getElementById('docker-sum');
@@ -5255,7 +5310,9 @@ _WEB_JS = r"""
       var box = document.getElementById('mirror-sum');
       if (!box) return;
       var lines = (d.results || []).map(function(x){
-        return x.name + ' ' + (x.ok ? '通' : '不通') + ' ' + x.ms + 'ms';
+        var line = x.name + ' ' + (x.ok ? '通' : '不通') + ' ' + x.ms + 'ms';
+        if (!x.ok) line += ' ' + (x.error || (x.code ? ('HTTP ' + x.code) : '未知原因'));
+        return line;
       });
       box.textContent = lines.join('；') + (d.recommended ? '；推荐 ' + d.recommended : '');
     }).catch(function(e){ alert(e.message); });
@@ -5277,13 +5334,16 @@ def _web_render_home(doc, mon, ports, session=None):
         if action:
             ch["web_action"] = action
         lockout = ("SSH" in str(ch.get("name") or "")) or ("防火墙" in str(ch.get("name") or ""))
-        show_cmd = ch.get("fix_cmd") and (lockout or not action or session.get("readonly"))
+        apt_hint = ("软件源索引为空" in str(ch.get("detail") or "")
+                    or "尚未更新缓存" in str(ch.get("detail") or ""))
+        show_cmd = ch.get("fix_cmd") and (lockout or not action or session.get("readonly") or apt_hint)
         fix = f"<code>{esc(ch.get('fix_cmd'))}</code>" if show_cmd else ""
+        hint = ' <span class="muted">需先 apt update</span>' if apt_hint else ""
         btn = ""
         if action and not session.get("readonly"):
-            btn = f' <button class="btn" data-action="{esc(action)}" type="button">预览并处理</button>'
+            btn = f'<button class="btn" data-action="{esc(action)}" type="button">预览并处理</button>'
         checks_html.append(
-            f'<li><strong>{esc(ch.get("name"))}</strong>：{esc(ch.get("detail"))}{fix}{btn}</li>')
+            f'<li><strong>{esc(ch.get("name"))}</strong>：{esc(ch.get("detail"))}{hint}{fix}{btn}</li>')
     mem = mon.get("memory") or {}
     mem_pct = _web_pct(mem.get("used_percent"))
     readonly = "1" if session.get("readonly") else "0"
@@ -5348,7 +5408,7 @@ def _web_render_home(doc, mon, ports, session=None):
 <p id="update-pkgs" class="muted"></p>
 <p id="auto-update-sum" class="muted"></p>
 <p class="ops"><button class="btn" data-action="update" type="button">预览并安装安全更新</button></p>
-<p class="ops"><label><input id="update-all-confirm" type="checkbox"> 我知道全部系统更新可能短暂重启服务</label>
+<p class="ops"><label class="inline"><input id="update-all-confirm" type="checkbox"> 我知道全部系统更新可能短暂重启服务</label>
 <button class="btn ghost" data-action="update_all" type="button">预览并全部更新</button></p>
 <p class="ops"><button class="btn" data-action="auto_update_on" type="button">开启自动安全更新</button>
 <button class="btn ghost" data-action="auto_update_off" type="button">关闭自动安全更新</button></p>
@@ -5969,7 +6029,8 @@ def optimize_report(journald_file=None, swap_path=None, fstab=None, state_dir=No
         add("net.core.somaxconn", None, "1024", "info", "读不到，跳过",
             item_id="somaxconn")
     elif somax.isdigit() and int(somax) >= 1024:
-        add("net.core.somaxconn", somax, "1024", "ok", "连接队列够用",
+        add("net.core.somaxconn", somax, "已达标，保持原值不变", "ok",
+            "连接队列已达标，保持原值不变",
             item_id="somaxconn")
     else:
         add("net.core.somaxconn", somax, "1024", "suggest",

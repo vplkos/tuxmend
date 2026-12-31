@@ -1190,3 +1190,95 @@ def test_output_polish_and_web_doctor_buttons(capsys, monkeypatch):
     assert "安全审计分" in html
     assert 'data-action="update"' in html
     assert "edit sshd_config" in html
+    assert "margin-left:8px" in html.replace(" ", "")
+    assert "label.inline" in html or "class=\"inline\"" in html
+
+
+def test_somaxconn_already_ok_keeps_value(monkeypatch):
+    monkeypatch.setattr(lg, "_read_sysctl", lambda key: {
+        "net.core.somaxconn": "4096",
+        "vm.swappiness": "10",
+        "fs.file-max": "9223372036854775807",
+        "net.ipv4.tcp_fastopen": "3",
+        "net.ipv4.tcp_congestion_control": "cubic",
+        "net.ipv4.tcp_available_congestion_control": "cubic",
+        "net.core.default_qdisc": "fq_codel",
+    }.get(key))
+    item = next(i for i in lg.optimize_report()["items"] if i.get("id") == "somaxconn")
+    assert item["status"] == "ok"
+    assert item["recommended"] == "已达标，保持原值不变"
+    assert "保持原值不变" in item["detail"]
+    html = lg._WEB_JS
+    assert "已达标，保持原值不变" in html
+    assert "当前未设置" in html
+    assert "当前 ?" not in html
+
+
+def test_update_preview_handles_none_counts(monkeypatch):
+    monkeypatch.setattr(lg, "do_update", lambda apply=False, upgrade_all=False: {
+        "applied": False,
+        "check": {"pending_updates": None, "security_updates": None,
+                  "pending_packages": [], "apt_lists_ready": False},
+        "hint": "软件源索引为空，尚未更新缓存，请先执行 apt update",
+    })
+    preview = lg._web_preview_action("update")
+    assert "None" not in preview["plain"]
+    assert "未知（软件源索引为空，请先执行 apt update）" in preview["plain"]
+    preview_all = lg._web_preview_action("update_all")
+    assert "None" not in preview_all["plain"]
+    assert "apt update" in preview_all["plain"]
+
+
+def test_web_hides_inapplicable_doctor_actions(monkeypatch):
+    monkeypatch.setattr(lg, "_systemd_running", lambda: False)
+    assert lg._web_safe_actions_for_check({
+        "name": "时间同步", "level": "yellow",
+        "detail": "timedatectl 已安装，但当前环境未运行 systemd/D-Bus，无法对时",
+    }) is None
+    assert lg._web_safe_actions_for_check({
+        "name": "其他安全巡检", "level": "yellow",
+        "detail": "自动安全更新：未开启",
+    }) is None
+    assert lg._web_safe_actions_for_check({
+        "name": "系统更新", "level": "yellow",
+        "detail": "软件源索引为空，尚未更新缓存，请先执行 apt update",
+    }) is None
+    html = lg._web_render_home(
+        {"level": "yellow", "score": 70, "audit_score": 60, "grade": "C",
+         "conclusion": "x", "counts": {"green": 0, "yellow": 1, "red": 0},
+         "checks": [{"level": "yellow", "name": "系统更新",
+                     "detail": "软件源索引为空，尚未更新缓存，请先执行 apt update",
+                     "fix_cmd": "sudo apt-get update"}],
+         "time": "now"},
+        {"host": "h", "os": "os", "kernel": "k", "load": {},
+         "memory": {}, "disks": []},
+        [],
+    )
+    assert "需先 apt update" in html
+    doctor_html = html.split('data-panel="doctor"', 1)[1].split("</section>", 1)[0]
+    assert 'data-action="update"' not in doctor_html
+
+
+def test_mirror_api_includes_failure_reason(monkeypatch):
+    import threading
+    import urllib.request
+
+    monkeypatch.setattr(lg, "mirror_test", lambda timeout=5, family=None: {
+        "family": "debian",
+        "recommended": None,
+        "results": [{"name": "tuna", "ok": False, "ms": 2571,
+                     "error": "HTTP 403", "url": "https://example.invalid/Release"}],
+        "error": "所有镜像都测不通，先检查网络",
+    })
+    s = lg.make_web_server("127.0.0.1", 0, token="t")
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{s.server_address[1]}/api/mirror?test=1",
+            headers={"X-Tuxmend-Token": "t"})
+        body = json_load(urllib.request.urlopen(req).read())
+        assert body["results"][0]["error"] == "HTTP 403"
+        assert "x.error" in lg._WEB_JS
+        assert "HTTP " in lg._WEB_JS
+    finally:
+        s.shutdown()
