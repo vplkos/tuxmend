@@ -75,7 +75,7 @@ python3 linux_guardian.py doctor
 sudo install -m 755 linux_guardian.py /usr/local/bin/tuxmend
 ```
 
-The installer honors `TUXMEND_REF` (default `main`; pin a tag or commit such as `v0.6.1`), `TUXMEND_INSTALL_DIR`, and an optional `TUXMEND_SHA256`.
+The installer honors `TUXMEND_REF` (default `main`; pin a tag or commit such as `v0.6.1`), `TUXMEND_INSTALL_DIR`, and an optional `TUXMEND_SHA256`. When a root install lands in `/usr/local/bin` or `/usr/bin` and systemd is running, an interactive session asks whether to add the optional systemd service (default no). Scripted installs can pass `--with-service` / `--no-service`, or `TUXMEND_SERVICE=yes` / `TUXMEND_SERVICE=no`.
 
 Then follow these three steps:
 

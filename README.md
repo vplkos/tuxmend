@@ -75,7 +75,7 @@ python3 linux_guardian.py doctor
 sudo install -m 755 linux_guardian.py /usr/local/bin/tuxmend
 ```
 
-安装脚本支持 `TUXMEND_REF`（默认 `main`，可钉到 `v0.6.1` 这类 tag 或 commit）、`TUXMEND_INSTALL_DIR` 和可选的 `TUXMEND_SHA256`。
+安装脚本支持 `TUXMEND_REF`（默认 `main`，可钉到 `v0.6.1` 这类 tag 或 commit）、`TUXMEND_INSTALL_DIR` 和可选的 `TUXMEND_SHA256`。以 root 装到 `/usr/local/bin` 或 `/usr/bin` 且本机在跑 systemd 时，交互安装会询问是否顺便装上 systemd 常驻服务（默认否）。脚本安装可用 `--with-service` / `--no-service`，或 `TUXMEND_SERVICE=yes` / `TUXMEND_SERVICE=no`。
 
 装好后按这三步走：
 

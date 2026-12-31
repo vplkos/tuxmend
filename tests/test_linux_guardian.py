@@ -1622,7 +1622,7 @@ def test_install_sh_syntax():
     assert "set -eu" in text
 
 
-def _run_install_sh(install_dir):
+def _run_install_sh(install_dir, extra_env=None, extra_args=None):
     import os
     import subprocess
 
@@ -1630,9 +1630,13 @@ def _run_install_sh(install_dir):
     env = os.environ.copy()
     env["TUXMEND_INSTALL_DIR"] = str(install_dir)
     env["TUXMEND_SOURCE"] = str(root / "linux_guardian.py")
-    return subprocess.run(
-        ["sh", str(root / "install.sh")],
-        capture_output=True, text=True, env=env)
+    env["NONINTERACTIVE"] = "1"
+    if extra_env:
+        env.update(extra_env)
+    cmd = ["sh", str(root / "install.sh")]
+    if extra_args:
+        cmd.extend(extra_args)
+    return subprocess.run(cmd, capture_output=True, text=True, env=env)
 
 
 def _uninstall_fixture(tmp_path, monkeypatch):
@@ -1681,6 +1685,29 @@ def test_install_sh_skips_unrelated_tmd(tmp_path):
     assert alien.is_file() and not alien.is_symlink()
     assert alien.read_text(encoding="utf-8") == "#!/bin/sh\necho unrelated-tmd\n"
     assert "skipping tmd alias" in result.stdout
+
+
+def test_install_sh_skips_service_when_disabled_or_noninteractive(tmp_path):
+    prompt = "是否顺便安装 systemd 常驻服务"
+
+    disabled = _run_install_sh(tmp_path / "no-service", extra_env={"TUXMEND_SERVICE": "no"})
+    assert disabled.returncode == 0, disabled.stderr + disabled.stdout
+    assert (tmp_path / "no-service" / "tuxmend").is_file()
+    assert prompt not in disabled.stdout and prompt not in disabled.stderr
+    assert "Skipping systemd service." in disabled.stdout
+
+    flagged = _run_install_sh(tmp_path / "flag-no", extra_args=["--no-service"])
+    assert flagged.returncode == 0, flagged.stderr + flagged.stdout
+    assert prompt not in flagged.stdout and prompt not in flagged.stderr
+    assert "Skipping systemd service." in flagged.stdout
+
+    quiet = _run_install_sh(
+        tmp_path / "noninteractive",
+        extra_env={"TUXMEND_SERVICE": "", "NONINTERACTIVE": "1", "CI": "true"})
+    assert quiet.returncode == 0, quiet.stderr + quiet.stdout
+    assert (tmp_path / "noninteractive" / "tuxmend").is_file()
+    assert prompt not in quiet.stdout and prompt not in quiet.stderr
+    assert "systemd service installed." not in quiet.stdout
 
 
 def test_uninstall_removes_tmd_alias(tmp_path, monkeypatch):
