@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tuxmend（Linux 安全管家）：初始化 / 清理 / 监控 / 更新 / DNS / 磁盘 / 体检 / 网页面板 / 多机 / 端口 / 安全组。
+"""tuxmend（Linux 安全管家）：初始化 / 清理 / 监控 / 更新 / DNS / 磁盘 / 体检 / 网页面板 / 多机 / 端口 / 安全组 / 优化 / systemd 服务 / 完整卸载。
 
 声明：不是杀毒软件，不保证绝对安全；默认 dry-run，改前备份；
 端口扫描仅限自有机器；云安全组责任在用户；数据只在本机。
@@ -24,7 +24,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 
 def run(cmd, timeout=15):
@@ -3132,6 +3132,732 @@ def do_web(host, port, token=None):
     return 0
 
 
+# ================= optimize / service / uninstall =================
+# optimize 只动可逆项，改前把原值记进 state，uninstall 时还原；
+# service 是可选的 systemd 托管（默认不装，手动跑完全够用）；
+# uninstall 完整卸载：服务、sysctl、二进制、配置、状态、日志，并明说哪些不动。
+STATE_DIR = Path("/var/lib/tuxmend")
+SYSCTL_FILE = Path("/etc/sysctl.d/99-tuxmend.conf")
+UNIT_DIR = Path("/etc/systemd/system")
+UNIT_NAMES = ("tuxmend-web.service", "tuxmend-doctor.service",
+              "tuxmend-doctor.timer")
+MANAGED_MARKER = "# Managed by tuxmend"
+# optimize 允许改的 sysctl 白名单（key -> 目标值），不接受用户输入
+OPTIMIZE_SYSCTL = {
+    "vm.swappiness": "10",
+    "net.core.somaxconn": "1024",
+    "net.ipv4.tcp_congestion_control": "bbr",
+    "net.core.default_qdisc": "fq",
+}
+
+
+def _systemd_running():
+    return which("systemctl") and Path("/run/systemd/system").is_dir()
+
+
+def _read_sysctl(key):
+    try:
+        return Path("/proc/sys", *key.split(".")).read_text().strip()
+    except OSError:
+        return None
+
+
+def _state_load(state_dir=None):
+    """状态文件不存在返回 {}；存在但损坏/读不了抛 ValueError（不能当空状态覆盖原记录）。"""
+    p = Path(state_dir or STATE_DIR) / "state.json"
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text())
+    except (OSError, ValueError) as e:
+        raise ValueError(f"状态文件 {p} 损坏或读不了：{e}；拒绝继续，防覆盖恢复记录") from e
+    if not isinstance(data, dict):
+        raise ValueError(f"状态文件 {p} 内容异常；拒绝继续")
+    return data
+
+
+def _state_save(state, state_dir=None):
+    d = Path(state_dir or STATE_DIR)
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    tmp = d / ".state.json.tmp"
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, d / "state.json")
+
+
+def optimize_report():
+    """只读优化体检：每项给现状/建议/风险，apply 只执行标了 action 的可逆项。"""
+    items = []
+
+    def add(name, current, recommended, status, detail, action=None):
+        items.append({"name": name, "current": current,
+                      "recommended": recommended, "status": status,
+                      "detail": detail, "action": action})
+
+    swap = _read_sysctl("vm.swappiness")
+    if swap is None:
+        add("vm.swappiness", None, "10", "info", "读不到，跳过")
+    elif swap.isdigit() and int(swap) <= 10:
+        add("vm.swappiness", swap, "≤10", "ok", "已较低，内存够时少用 swap")
+    else:
+        add("vm.swappiness", swap, "10", "suggest",
+            "VPS/服务器建议调低，减少 swap 抖动（桌面机可不改）",
+            "sysctl:vm.swappiness")
+
+    somax = _read_sysctl("net.core.somaxconn")
+    if somax is None:
+        add("net.core.somaxconn", None, "1024", "info", "读不到，跳过")
+    elif somax.isdigit() and int(somax) >= 1024:
+        add("net.core.somaxconn", somax, "1024", "ok", "连接队列够用")
+    else:
+        add("net.core.somaxconn", somax, "1024", "suggest",
+            "突发连接多时小队列会丢连接，调到 1024",
+            "sysctl:net.core.somaxconn")
+
+    cc = _read_sysctl("net.ipv4.tcp_congestion_control")
+    avail = (_read_sysctl("net.ipv4.tcp_available_congestion_control") or "").split()
+    qdisc = _read_sysctl("net.core.default_qdisc")
+    if cc == "bbr":
+        add("TCP 拥塞控制", cc, "bbr", "ok", f"已是 BBR（qdisc={qdisc}）")
+    elif "bbr" in avail:
+        add("TCP 拥塞控制", cc, "bbr", "suggest",
+            "内核支持 BBR，弱网/跨洋链路吞吐更好；同时 qdisc 设 fq",
+            "sysctl:net.ipv4.tcp_congestion_control")
+    else:
+        add("TCP 拥塞控制", cc, "bbr", "info",
+            "内核未加载 tcp_bbr 模块，不自动加载；想用先 modprobe tcp_bbr 再跑 optimize")
+
+    if not _systemd_running():
+        add("fstrim.timer（SSD 定期 TRIM）", None, "enabled", "info",
+            "非 systemd 环境，跳过")
+    else:
+        code, out, _ = run(["systemctl", "is-enabled", "fstrim.timer"])
+        state = out or "unknown"
+        if state == "enabled":
+            add("fstrim.timer（SSD 定期 TRIM）", state, "enabled", "ok",
+                "已开启，SSD 定期回收")
+        elif run(["systemctl", "cat", "fstrim.timer"])[0] == 0:
+            add("fstrim.timer（SSD 定期 TRIM）", state, "enabled", "suggest",
+                "有 fstrim 但没开定时器，SSD 建议开启（机械盘无害）",
+                "fstrim")
+        else:
+            add("fstrim.timer（SSD 定期 TRIM）", state, "enabled", "info",
+                "系统无 fstrim.timer，跳过")
+
+    add("日志/缓存占用", None, None, "info",
+        "不在 optimize 里删东西；看占用跑 disk，清缓存跑 clean（dry-run 先看）")
+    add("不碰的项", None, None, "info",
+        "CPU 调速、透明大页、fstab noatime、内核参数大调：收益因机而异、"
+        "改错代价大，tuxmend 不自动动")
+    return {"items": items,
+            "suggestions": [i for i in items if i["status"] == "suggest"]}
+
+
+def do_optimize(apply=False, sysctl_file=None, state_dir=None):
+    report = optimize_report()
+    result = {"report": report, "applied": False, "results": [],
+              "error": None, "sysctl_file": str(sysctl_file or SYSCTL_FILE)}
+    todo = report["suggestions"]
+    if not apply:
+        return result
+    if os.geteuid() != 0:
+        result["error"] = "需要 root：sudo tuxmend optimize --apply"
+        return result
+    if not todo:
+        result["applied"] = True
+        result["results"].append({"step": "optimize", "code": 0,
+                                  "output": "没有可优化项，什么都没改"})
+        return result
+
+    try:
+        state = _state_load(state_dir)
+    except ValueError as e:
+        result["error"] = str(e)
+        return result
+    originals = state.setdefault("sysctl_originals", {})
+    sysctl_todo = {}
+    for item in todo:
+        action = item["action"] or ""
+        if action.startswith("sysctl:"):
+            key = action.split(":", 1)[1]
+            sysctl_todo[key] = OPTIMIZE_SYSCTL[key]
+            if key == "net.ipv4.tcp_congestion_control":
+                sysctl_todo["net.core.default_qdisc"] = "fq"
+    if sysctl_todo:
+        _target = Path(sysctl_file or SYSCTL_FILE)
+        if _target.exists() and MANAGED_MARKER not in _target.read_text(errors="ignore"):
+            result["error"] = (f"{_target} 已存在且不是 tuxmend 管理的，拒绝覆盖；"
+                               "未做任何改动，请先人工确认该文件")
+            return result
+    # 本次快照（失败回滚用）与首次原值（卸载还原用）分开记；
+    # 读不到当前值的键不改（没法回滚就不动）
+    snapshot = {}
+    for key in list(sysctl_todo):
+        cur = _read_sysctl(key)
+        if cur is None:
+            result["results"].append({"step": f"sysctl {key}", "code": 1,
+                                      "output": "读不到当前值，跳过不改"})
+            del sysctl_todo[key]
+            continue
+        snapshot[key] = cur
+        if key not in originals:
+            originals[key] = cur
+    # 先持久化恢复记录，再改系统；存不了就不改
+    try:
+        _state_save(state, state_dir)
+    except OSError as e:
+        result["error"] = f"恢复记录保存失败，未做任何改动：{e}"
+        return result
+
+    if sysctl_todo:
+        target = Path(sysctl_file or SYSCTL_FILE)
+        backup = backup_file(str(target)) if target.exists() else None
+        lines = [MANAGED_MARKER + " optimize；卸载时自动删除并还原原值"]
+        # 保留文件里已有的、仍在白名单内的旧键，避免本次覆盖丢掉上次的
+        existing = {}
+        if target.exists():
+            for line in target.read_text(errors="ignore").splitlines():
+                m = re.match(r"\s*([\w.]+)\s*=\s*(\S+)", line)
+                if m and m.group(1) in OPTIMIZE_SYSCTL:
+                    existing[m.group(1)] = m.group(2)
+        merged = {**existing, **sysctl_todo}
+        lines += [f"{k} = {v}" for k, v in sorted(merged.items())]
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(target.name + ".tmp")
+            tmp.write_text("\n".join(lines) + "\n")
+            os.replace(tmp, target)
+        except OSError as e:
+            result["error"] = f"写 {target} 失败：{e}"
+            return result
+        failed = []
+        for key, value in sorted(sysctl_todo.items()):
+            code, out, err = run(["sysctl", "-w", f"{key}={value}"])
+            result["results"].append(
+                {"step": f"sysctl {key}={value}", "code": code,
+                 "output": (out or err)[-300:]})
+            if code != 0:
+                failed.append(key)
+        if failed:
+            # 回滚：恢复 sysctl 文件 + 已改的运行时值
+            if backup:
+                shutil.copy2(backup, target)
+            else:
+                target.unlink(missing_ok=True)
+            rollback_failed = []
+            for key in sysctl_todo:
+                code, _, _ = run(["sysctl", "-w", f"{key}={snapshot[key]}"])
+                if code != 0:
+                    rollback_failed.append(key)
+            result["error"] = (f"sysctl 设置失败 {failed}，已按本次快照回滚"
+                               + (f"；但回滚也失败：{rollback_failed}，请手动恢复"
+                                  if rollback_failed else ""))
+            return result
+        result["results"].append(
+            {"step": "持久化", "code": 0,
+             "output": f"已写 {target}" + (f"（旧文件备份 {backup}）" if backup else "")})
+
+    for item in todo:
+        if item["action"] == "fstrim":
+            state["fstrim_enable_pending"] = True
+            try:
+                _state_save(state, state_dir)
+            except OSError as e:
+                result["error"] = f"恢复记录保存失败，未启用 fstrim：{e}"
+                return result
+            code, out, err = run(["systemctl", "enable", "--now", "fstrim.timer"])
+            state.pop("fstrim_enable_pending", None)
+            result["results"].append(
+                {"step": "启用 fstrim.timer", "code": code,
+                 "output": (out or err)[-300:] or "已启用"})
+            if code == 0:
+                state["fstrim_enabled_by_tuxmend"] = True
+                try:
+                    _state_save(state, state_dir)
+                except OSError as e:
+                    result["error"] = f"fstrim 已启用但状态保存失败：{e}"
+            else:
+                try:
+                    _state_save(state, state_dir)
+                except OSError:
+                    pass
+                result["error"] = "fstrim.timer 启用失败（sysctl 项已生效，可单独重试）"
+
+    try:
+        _state_save(state, state_dir)
+    except OSError as e:
+        result["error"] = f"状态保存失败：{e}（改动已生效，卸载时可能无法自动还原原值）"
+        return result
+    result["applied"] = result["error"] is None
+    return result
+
+
+def print_optimize(r):
+    mark = {"ok": "✓", "suggest": "→", "info": "i"}
+    for i in r["report"]["items"]:
+        cur = f" 现={i['current']}" if i["current"] is not None else ""
+        rec = f" 建议={i['recommended']}" if i["recommended"] else ""
+        print(f"[{mark.get(i['status'], '?')}] {i['name']}{cur}{rec}：{i['detail']}")
+    if r.get("error"):
+        print(r["error"])
+    elif not r["applied"]:
+        n = len(r["report"]["suggestions"])
+        print(f"dry-run，未执行。{n} 项可优化，确认后：sudo tuxmend optimize --apply"
+              "（改前记原值，uninstall 时还原）" if n else "没有可优化项。")
+    for res in r["results"]:
+        print(f"[{res['step']}] exit={res['code']} {res['output']}")
+
+
+def _self_command():
+    """systemd ExecStart 命令：只认 root 拥有的固定安装路径。
+
+    服务以 root 运行，若引用普通用户可写的源码/PATH 路径，等于给该用户
+    留持久化提权后门；所以不回退到当前脚本路径，没装好就拒绝并给安装命令。
+    """
+    for cand in ("/usr/local/bin/tuxmend", "/usr/bin/tuxmend"):
+        p = Path(cand)
+        if p.exists():
+            _validate_exec_path(p)
+            return [cand]
+    raise ValueError(
+        "未找到已安装的 /usr/local/bin/tuxmend；systemd 服务以 root 运行，"
+        "不能引用用户可写的源码路径。请先："
+        "sudo install -m 755 linux_guardian.py /usr/local/bin/tuxmend")
+
+
+def _validate_exec_path(p):
+    if any(c in str(p) for c in " \t\n\r\"'%$\\"):
+        raise ValueError(f"路径含 systemd 特殊字符 {p}，拒绝写入单元")
+    if p.is_symlink() or not p.is_file():
+        raise ValueError(f"{p} 不是普通文件（或为符号链接），拒绝用作 root 服务入口")
+    chain = [p, *p.parents]
+    for item in chain:
+        try:
+            st = item.stat()
+        except OSError as e:
+            raise ValueError(f"无法检查 {item}：{e}") from e
+        if st.st_uid != 0:
+            raise ValueError(f"{item} 不是 root 拥有，拒绝用作 root 服务入口")
+        if st.st_mode & 0o022:
+            raise ValueError(f"{item} 组/其他用户可写，拒绝用作 root 服务入口")
+    if not os.access(p, os.X_OK):
+        raise ValueError(f"{p} 不可执行")
+
+
+def _unit_contents(command=None):
+    cmd = " ".join(command or _self_command())
+    hardening = ("NoNewPrivileges=true\nPrivateTmp=true\n"
+                 "ProtectSystem=full\nProtectHome=read-only\n")
+    return {
+        "tuxmend-web.service": (
+            f"{MANAGED_MARKER}\n[Unit]\n"
+            "Description=tuxmend 只读网页面板（仅本机）\n"
+            "After=network.target\n\n[Service]\n"
+            f"ExecStart={cmd} web --host 127.0.0.1 --port 8765\n"
+            "Restart=on-failure\nRestartSec=5\n" + hardening +
+            "\n[Install]\nWantedBy=multi-user.target\n"),
+        "tuxmend-doctor.service": (
+            f"{MANAGED_MARKER}\n[Unit]\n"
+            "Description=tuxmend 每日体检（结果看 journalctl -u tuxmend-doctor）\n\n"
+            "[Service]\nType=oneshot\n"
+            f"ExecStart={cmd} doctor --json\n" + hardening),
+        "tuxmend-doctor.timer": (
+            f"{MANAGED_MARKER}\n[Unit]\n"
+            "Description=tuxmend 每日体检定时器\n\n[Timer]\n"
+            "OnCalendar=daily\nRandomizedDelaySec=1h\nPersistent=true\n\n"
+            "[Install]\nWantedBy=timers.target\n"),
+    }
+
+
+def service_status(unit_dir=None):
+    unit_dir = Path(unit_dir or UNIT_DIR)
+    units = []
+    for name in UNIT_NAMES:
+        p = unit_dir / name
+        managed = False
+        if p.exists():
+            try:
+                managed = MANAGED_MARKER in p.read_text(errors="ignore")
+            except OSError:
+                pass
+        enabled = active = None
+        if _systemd_running():
+            enabled = run(["systemctl", "is-enabled", name])[1] or None
+            active = run(["systemctl", "is-active", name])[1] or None
+        units.append({"unit": name, "installed": p.exists(),
+                      "managed": managed, "enabled": enabled, "active": active})
+    return {"systemd": _systemd_running(), "units": units,
+            "note": "可选功能：不装 systemd 也能手动跑 doctor/web；"
+                    "装了就是面板常驻本机 + 每天自动体检一次"}
+
+
+def do_service(action="status", apply=False, unit_dir=None, command=None):
+    unit_dir = Path(unit_dir or UNIT_DIR)
+    if action == "status":
+        return {"action": action, "applied": False,
+                "status": service_status(unit_dir), "results": [], "error": None}
+    result = {"action": action, "applied": False, "results": [], "error": None}
+    if action == "install":
+        try:
+            contents = _unit_contents(command)
+        except ValueError as e:
+            result["error"] = str(e)
+            return result
+        result["plan"] = [f"写 {unit_dir / name}" for name in contents] + [
+            "systemctl daemon-reload",
+            "systemctl enable --now tuxmend-web.service tuxmend-doctor.timer"]
+        result["units"] = contents
+        if not apply:
+            return result
+        if not _systemd_running():
+            result["error"] = "这台机器没跑 systemd（容器/WSL？），装不了服务；手动跑 tuxmend web/doctor 即可"
+            return result
+        if os.geteuid() != 0:
+            result["error"] = "需要 root：sudo tuxmend service install --apply"
+            return result
+        for name, text in contents.items():
+            p = unit_dir / name
+            if p.exists() and MANAGED_MARKER not in p.read_text(errors="ignore"):
+                result["error"] = f"{p} 已存在且不是 tuxmend 管理的，拒绝覆盖；请先人工确认"
+                return result
+        written = []
+        try:
+            for name, text in contents.items():
+                p = unit_dir / name
+                tmp = p.with_name(p.name + ".tmp")
+                tmp.write_text(text)
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, p)
+                written.append(p)
+        except OSError as e:
+            result["error"] = f"写单元文件失败：{e}"
+            return result
+        for cmd in (["systemctl", "daemon-reload"],
+                    ["systemctl", "enable", "--now",
+                     "tuxmend-web.service", "tuxmend-doctor.timer"]):
+            code, out, err = run(cmd, timeout=60)
+            result["results"].append({"step": " ".join(cmd), "code": code,
+                                      "output": (out or err)[-300:]})
+            if code != 0:
+                result["error"] = f"{' '.join(cmd)} 失败，单元文件已写入，可 service uninstall --apply 清理"
+                return result
+        result["applied"] = True
+        result["status"] = service_status(unit_dir)
+        return result
+    if action == "uninstall":
+        result["plan"] = ["systemctl disable --now tuxmend-web.service tuxmend-doctor.timer"] + \
+            [f"删 {unit_dir / name}（仅限 tuxmend 管理的）" for name in UNIT_NAMES] + \
+            ["systemctl daemon-reload"]
+        if not apply:
+            return result
+        if os.geteuid() != 0 and any((unit_dir / n).exists() for n in UNIT_NAMES):
+            result["error"] = "需要 root：sudo tuxmend service uninstall --apply"
+            return result
+        result["results"] = _remove_service_units(unit_dir)
+        result["applied"] = all(r["code"] == 0 for r in result["results"])
+        if not result["applied"]:
+            result["error"] = "部分单元没清干净，看 results"
+        return result
+    result["error"] = f"未知 action：{action}"
+    return result
+
+
+def _remove_service_units(unit_dir=None):
+    unit_dir = Path(unit_dir or UNIT_DIR)
+    results = []
+    for name in UNIT_NAMES:
+        p = unit_dir / name
+        if not p.exists() and not p.is_symlink():
+            results.append({"step": f"删 {p}", "code": 0, "output": "不存在，跳过"})
+            continue
+        try:
+            managed = (not p.is_symlink()
+                       and MANAGED_MARKER in p.read_text(errors="ignore"))
+        except OSError:
+            managed = False
+        if not managed:
+            # 非托管单元：不停用、不删除（可能是别人同名的服务）
+            results.append({"step": f"删 {p}", "code": 1,
+                            "output": "不是 tuxmend 管理的单元，不停用不删除"})
+            continue
+        if _systemd_running() and name != "tuxmend-doctor.service":
+            code, out, err = run(["systemctl", "disable", "--now", name],
+                                 timeout=60)
+            results.append({"step": f"systemctl disable --now {name}",
+                            "code": code,
+                            "output": (out or err)[-300:] or "已停用"})
+            if code != 0:
+                results.append({"step": f"删 {p}", "code": 1, "fatal": True,
+                                "output": "停用失败，保留单元文件以便重试"})
+                continue
+        try:
+            p.unlink()
+            results.append({"step": f"删 {p}", "code": 0, "output": "已删除"})
+        except OSError as e:
+            results.append({"step": f"删 {p}", "code": 1, "fatal": True,
+                            "output": str(e)})
+    if _systemd_running():
+        code, out, err = run(["systemctl", "daemon-reload"], timeout=60)
+        results.append({"step": "systemctl daemon-reload", "code": code,
+                        "output": (out or err)[-300:]})
+    return results
+
+
+def print_service(r):
+    if r.get("status"):
+        st = r["status"]
+        print(f"systemd：{'在跑' if st['systemd'] else '未运行'}；{st['note']}")
+        for u in st["units"]:
+            print(f"{u['unit']}：{'已装' if u['installed'] else '未装'}"
+                  f" enabled={u['enabled']} active={u['active']}")
+    for line in r.get("plan", []):
+        print(f"计划：{line}")
+    if r.get("error"):
+        print(r["error"])
+    elif r["action"] != "status" and not r["applied"]:
+        print("dry-run，未执行。确认后加 --apply（需 sudo）")
+    for res in r.get("results", []):
+        print(f"[{res['step']}] exit={res['code']} {res['output']}")
+
+
+def _rmtree_nofollow(path):
+    """递归删目录，全程 dir_fd + O_NOFOLLOW：中途被换成符号链接也只删链接本身。"""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for name in os.listdir(fd):
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat_is_dir(st.st_mode):
+                _rmtree_nofollow_fd(fd, name)
+            else:
+                os.unlink(name, dir_fd=fd)
+    finally:
+        os.close(fd)
+    os.rmdir(path)
+
+
+def stat_is_dir(mode):
+    import stat as _stat
+    return _stat.S_ISDIR(mode)
+
+
+def _rmtree_nofollow_fd(parent_fd, name):
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                 dir_fd=parent_fd)
+    try:
+        for child in os.listdir(fd):
+            st = os.stat(child, dir_fd=fd, follow_symlinks=False)
+            if stat_is_dir(st.st_mode):
+                _rmtree_nofollow_fd(fd, child)
+            else:
+                os.unlink(child, dir_fd=fd)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+
+def _config_dirs(home=None):
+    """要清的配置目录：当前用户 + sudo 原用户（root 跑卸载时别漏掉真用户那份）。"""
+    dirs = []
+    homes = [Path(home).expanduser()] if home else [Path.home()]
+    if not home and os.geteuid() == 0 and os.environ.get("SUDO_USER"):
+        user = os.environ["SUDO_USER"]
+        if re.fullmatch(r"[a-z_][a-z0-9_-]*", user):
+            try:
+                import pwd
+                homes.append(Path(pwd.getpwnam(user).pw_dir))
+            except (KeyError, ImportError):
+                pass
+    for h in homes:
+        d = h / ".config" / "tuxmend"
+        if d not in dirs:
+            dirs.append(d)
+    return dirs
+
+
+def uninstall_plan(keep_config=False, home=None, binary=None, unit_dir=None,
+                   sysctl_file=None, state_dir=None, log_file=None):
+    unit_dir = Path(unit_dir or UNIT_DIR)
+    state_dir = Path(state_dir or STATE_DIR)
+    sysctl_file = Path(sysctl_file or SYSCTL_FILE)
+    log_file = Path(log_file or "/var/log/tuxmend.log")
+    # 只删固定安装路径，不按 PATH 扩大删除范围（防删掉其他安装/包装脚本）
+    binaries = [Path(binary) if binary else Path("/usr/local/bin/tuxmend")]
+    entries = []
+    for name in UNIT_NAMES:
+        p = unit_dir / name
+        entries.append({"path": str(p), "label": f"systemd 单元 {name}",
+                        "exists": p.exists() or p.is_symlink(),
+                        "needs_root": True, "kind": "unit"})
+    sysctl_ours = False
+    try:
+        sysctl_ours = (sysctl_file.exists() and not sysctl_file.is_symlink()
+                       and MANAGED_MARKER in sysctl_file.read_text(errors="ignore"))
+    except OSError:
+        pass
+    entries.append({"path": str(sysctl_file), "label": "optimize 的 sysctl 持久化文件"
+                    "（并把运行时值还原为改前原值）",
+                    "exists": sysctl_file.exists(), "needs_root": True,
+                    "kind": "sysctl", "ours": sysctl_ours})
+    entries.append({"path": str(state_dir), "label": "状态目录（原值记录等）",
+                    "exists": state_dir.exists(), "needs_root": True,
+                    "kind": "state"})
+    entries.append({"path": str(log_file), "label": "日志文件",
+                    "exists": log_file.exists(), "needs_root": True,
+                    "kind": "file"})
+    for b in binaries:
+        ours = False
+        try:
+            ours = (not b.is_symlink() and b.is_file()
+                    and "tuxmend（Linux 安全管家）" in b.read_text(errors="ignore")[:2000])
+        except OSError:
+            pass
+        entries.append({"path": str(b), "label": "tuxmend 二进制",
+                        "exists": b.exists() or b.is_symlink(),
+                        "needs_root": str(b).startswith(("/usr/", "/etc/", "/var/")),
+                        "kind": "binary", "ours": ours})
+    if not keep_config:
+        for d in _config_dirs(home):
+            entries.append({"path": str(d),
+                            "label": "用户配置（fleet 机器清单等）",
+                            "exists": d.exists(), "needs_root": False,
+                            "kind": "config"})
+    keep = ["sshd_config/resolv.conf 等 .bak-* 备份（你的数据，不动）",
+            "init 装的软件包（curl/vim/htop/fail2ban 等，系统共用，不卸）",
+            "防火墙规则、DNS、时区等已生效的系统改动（不回滚，怕把你锁门外）",
+            "git clone 的源码目录（自己删）",
+            "其他用户的 ~/.config/tuxmend（切到该用户再跑一次 uninstall）"]
+    if keep_config:
+        keep.append("用户配置 ~/.config/tuxmend（--keep-config）")
+    return {"entries": entries, "keep": keep}
+
+
+def do_uninstall(apply=False, keep_config=False, **paths):
+    plan = uninstall_plan(keep_config=keep_config, **paths)
+    result = {"plan": plan, "applied": False, "results": [], "error": None}
+    if not apply:
+        return result
+    try:
+        state = _state_load(paths.get("state_dir"))
+    except ValueError as e:
+        result["error"] = str(e) + "；未做任何删除，修好状态文件后重试"
+        return result
+    is_root = os.geteuid() == 0
+    skipped = []
+
+    # 1) systemd 服务先停再删
+    if any(e["kind"] == "unit" and e["exists"] for e in plan["entries"]):
+        if is_root:
+            result["results"] += _remove_service_units(paths.get("unit_dir"))
+            if any(r.get("fatal") for r in result["results"]):
+                result["error"] = ("服务停用/删除失败，已中止卸载并保留程序与状态记录，"
+                                   "修好后重试：sudo tuxmend uninstall --apply")
+                return result
+        else:
+            skipped.append("systemd 单元（需 sudo）")
+    # 2) optimize 还原：运行时 sysctl 原值 + fstrim
+    originals = state.get("sysctl_originals") or {}
+    if originals:
+        if is_root:
+            for key, value in sorted(originals.items()):
+                if key in OPTIMIZE_SYSCTL and value is not None and \
+                        re.fullmatch(r"[A-Za-z0-9_.-]+", str(value)):
+                    code, out, err = run(["sysctl", "-w", f"{key}={value}"])
+                    result["results"].append(
+                        {"step": f"还原 sysctl {key}={value}", "code": code,
+                         "output": (out or err)[-200:]})
+        else:
+            skipped.append("sysctl 运行时原值还原（需 sudo）")
+    if state.get("fstrim_enabled_by_tuxmend") or state.get("fstrim_enable_pending"):
+        if is_root and _systemd_running():
+            code, out, err = run(["systemctl", "disable", "--now", "fstrim.timer"])
+            result["results"].append(
+                {"step": "停用 optimize 开的 fstrim.timer", "code": code,
+                 "output": (out or err)[-200:]})
+        elif not is_root:
+            skipped.append("fstrim.timer 停用（需 sudo）")
+        else:
+            result["results"].append(
+                {"step": "停用 optimize 开的 fstrim.timer", "code": 1,
+                 "output": "systemd 未运行，无法确认停用"})
+    # 恢复失败就停在这里：保留状态/程序/持久化文件，修好后可幂等重试
+    restore_failed = [r for r in result["results"]
+                      if r["code"] != 0 and r["step"].startswith(("还原", "停用"))]
+    if restore_failed or (skipped and originals):
+        result["error"] = ("恢复未完成，已保留状态记录和程序以便重试："
+                           + "；".join(r["step"] for r in restore_failed)
+                           + ("；".join(skipped)))
+        return result
+    # 3) 文件/目录（binary 最后删，免得删了自己还没干完活）
+    order = {"sysctl": 0, "state": 1, "file": 2, "config": 3, "binary": 4}
+    for e in sorted((x for x in plan["entries"] if x["kind"] != "unit"),
+                    key=lambda x: order.get(x["kind"], 9)):
+        p = Path(e["path"])
+        if not e["exists"]:
+            continue
+        if e["kind"] in ("binary", "sysctl") and not e.get("ours"):
+            result["results"].append(
+                {"step": f"删 {p}", "code": 1,
+                 "output": "不是 tuxmend 管理的文件，拒绝删除"})
+            continue
+        if e["needs_root"] and not is_root:
+            skipped.append(f"{p}（需 sudo）")
+            continue
+        # 配置目录防误删/防符号链接越界：任一级是链接或解析后偏离预期都拒绝
+        if e["kind"] == "config":
+            home_dir = p.parent.parent
+            if (p.parts[-2:] != (".config", "tuxmend")
+                    or p.is_symlink() or p.parent.is_symlink()
+                    or p.resolve() != (home_dir.resolve() / ".config" / "tuxmend")):
+                result["results"].append(
+                    {"step": f"删 {p}", "code": 1,
+                     "output": "路径含符号链接或偏离 ~/.config/tuxmend，拒绝递归删除；请人工确认"})
+                continue
+        try:
+            if p.is_dir() and not p.is_symlink():
+                _rmtree_nofollow(p)
+            else:
+                p.unlink()
+            result["results"].append({"step": f"删 {p}", "code": 0,
+                                      "output": "已删除"})
+        except OSError as exc:
+            result["results"].append({"step": f"删 {p}", "code": 1,
+                                      "output": str(exc)})
+            if e["kind"] == "sysctl":
+                result["error"] = ("sysctl 持久化文件删除失败，已中止并保留状态记录，"
+                                   "修好后重试卸载")
+                return result
+    failed = [r for r in result["results"] if r["code"] != 0]
+    result["applied"] = not skipped and not failed
+    if skipped:
+        result["error"] = ("部分没删（权限不够）： " + "；".join(skipped) +
+                           "。补跑：sudo tuxmend uninstall --apply")
+    elif failed:
+        result["error"] = "部分删除失败，看 results"
+    return result
+
+
+def print_uninstall(r):
+    for e in r["plan"]["entries"]:
+        mark = "删" if e["exists"] else "无"
+        print(f"[{mark}] {e['path']} — {e['label']}")
+    print("不动的：")
+    for k in r["plan"]["keep"]:
+        print(f"  - {k}")
+    if r.get("error"):
+        print(r["error"])
+    elif not r["applied"]:
+        print("dry-run，未执行。确认后：sudo tuxmend uninstall --apply"
+              "（保留 fleet 配置加 --keep-config）")
+    for res in r["results"]:
+        print(f"[{res['step']}] exit={res['code']} {res['output']}")
+    if r["applied"]:
+        print("卸载完成。源码目录和备份还在，需要自己删。")
+
+
 # ---------- 输出 ----------
 def print_monitor(m):
     print(f"主机 {m['host']}  {m['os']}  内核 {m['kernel']}  {m['time']}")
@@ -3175,10 +3901,13 @@ def main(argv=None):
                             ("web", "只读网页面板"),
                             ("ports", "端口巡检/扫描（只扫自己机器）"),
                             ("sg", "云安全组开端口引导"),
-                            ("fleet", "多机巡检（SSH密钥）")):
+                            ("fleet", "多机巡检（SSH密钥）"),
+                            ("optimize", "系统优化（只动可逆项，默认只出计划）"),
+                            ("service", "systemd 服务（可选：面板常驻+每日体检）"),
+                            ("uninstall", "完整卸载（默认只出计划）")):
         p = sub.add_parser(name, help=help_text, allow_abbrev=False)
         p.add_argument("--json", action="store_true", help="JSON 输出")
-        if name in ("init", "clean", "update", "dns"):
+        if name in ("init", "clean", "update", "dns", "optimize", "service", "uninstall"):
             p.add_argument("--apply", action="store_true", help="真正执行（默认 dry-run）")
         if name == "dns":
             p.add_argument("--servers", help="逗号分隔，如 223.5.5.5,119.29.29.29")
@@ -3200,6 +3929,12 @@ def main(argv=None):
             p.add_argument("--name"); p.add_argument("--host"); p.add_argument("--user")
             p.add_argument("--port", type=int, default=22); p.add_argument("--identity")
             p.add_argument("--config", default=None)
+        if name == "service":
+            p.add_argument("action", nargs="?", default="status",
+                           choices=("install", "status", "uninstall"))
+        if name == "uninstall":
+            p.add_argument("--keep-config", action="store_true",
+                           help="保留 ~/.config/tuxmend（fleet 配置）")
     args = parser.parse_args(argv)
 
     if args.cmd == "monitor":
@@ -3296,6 +4031,27 @@ def main(argv=None):
                 else: print_fleet(r)
                 return 0 if r.get("failed",0)==0 else 1
         except ValueError as e: print(e); return 2
+    elif args.cmd == "optimize":
+        r = do_optimize(apply=args.apply)
+        if args.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+        else:
+            print_optimize(r)
+        return 1 if r.get("error") else 0
+    elif args.cmd == "service":
+        r = do_service(args.action, apply=args.apply)
+        if args.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+        else:
+            print_service(r)
+        return 1 if r.get("error") else 0
+    elif args.cmd == "uninstall":
+        r = do_uninstall(apply=args.apply, keep_config=args.keep_config)
+        if args.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+        else:
+            print_uninstall(r)
+        return 1 if (args.apply and not r["applied"]) else 0
     elif args.cmd == "init":
         r = do_init(apply=args.apply)
         if args.json:

@@ -3,7 +3,7 @@
 Windows 有电脑安全管家，Linux 没有——那就自己做一个。
 
 **帮扎啤实现大神般操作：买了 VPS 不知道下一步干啥，tuxmend 一条龙带你走完。**
-从机器拿到手开始：**初始化 → 更新补丁 → DNS → 磁盘 → 清理 → 端口/安全组 → 一键体检 → 多机巡检**，一个零依赖 Python 脚本搞定，不用背命令、不用到处抄教程。
+从机器拿到手开始：**初始化 → 更新补丁 → DNS → 磁盘 → 清理 → 端口/安全组 → 一键体检 → 多机巡检 → 优化 → （可选）systemd 常驻 → 完整卸载**，一个零依赖 Python 脚本搞定，不用背命令、不用到处抄教程。
 
 > 原名 tuxguard，现改名 **tuxmend**。仓库：<https://github.com/vplkos/tuxmend>，安装后命令为 `tuxmend`，脚本文件仍为 `linux_guardian.py`。
 
@@ -51,6 +51,9 @@ Windows 有电脑安全管家，Linux 没有——那就自己做一个。
 | `fleet` | 多机管理：用 SSH 密钥批量巡检你自己的多台机器，一处看全部状态 |
 | `ports` | 端口巡检 + 扫描：看本机监听端口、扫自己机器的开放端口，揪出不该暴露的服务 |
 | `sg` | 云安全组引导：阿里云/腾讯云/华为云/AWS/Oracle 该放行什么、不该放行什么，一步步带你配 |
+| `optimize` | 系统优化：swappiness/somaxconn/BBR/fstrim，只动可逆项，改前记原值，卸载时还原 |
+| `service` | systemd 服务（可选）：面板常驻本机 + 每日自动体检；不装也能手动跑 |
+| `uninstall` | 完整卸载：停服务、还原优化、删二进制/配置/状态/日志，并明说哪些不动 |
 
 ## 新功能说明
 
@@ -93,6 +96,39 @@ tuxmend sg
 - 覆盖阿里云、腾讯云、华为云、AWS、Oracle：买完 VPS 安全组该怎么配、SSH/Web 端口怎么放行、数据库等敏感端口为什么不能全网放行。
 - 只做引导和检查清单，不登录你的云账号、不代改规则；最终配置由你在云控制台确认。
 
+### `optimize` — 系统优化（只动可逆项）
+
+```bash
+tuxmend optimize              # 先看建议（dry-run）
+sudo tuxmend optimize --apply # 真执行
+```
+
+- 只动四项：`vm.swappiness` 调到 10、`net.core.somaxconn` 调到 1024、内核支持时开 BBR+fq、开启 `fstrim.timer`（SSD 定期 TRIM）。
+- 改前把原值记进 `/var/lib/tuxmend/state.json`，持久化写 `/etc/sysctl.d/99-tuxmend.conf`；`uninstall` 时自动还原原值、删掉持久化文件。
+- CPU 调速、透明大页、fstab、内核参数大调这类因机而异、改错代价大的，**不自动动**，只在报告里说明。
+
+### `service` — systemd 常驻（可选）
+
+```bash
+tuxmend service                        # 看状态（默认）
+sudo tuxmend service install --apply   # 装：面板常驻 + 每日体检
+sudo tuxmend service uninstall --apply # 只卸服务，工具本体保留
+```
+
+- **不装完全没问题**：手动跑 `doctor`/`web` 是一样的。装了就是两个单元：`tuxmend-web.service`（只读面板，只绑 `127.0.0.1:8765`，不暴露公网）+ `tuxmend-doctor.timer`（每天自动体检一次，结果 `journalctl -u tuxmend-doctor` 看）。
+- 单元带硬化（`NoNewPrivileges`/`ProtectSystem=full`/`ProtectHome=read-only` 等）；已存在同名但非 tuxmend 管理的单元文件拒绝覆盖/删除。
+
+### `uninstall` — 完整卸载
+
+```bash
+tuxmend uninstall               # 先看删什么、不动什么（dry-run）
+sudo tuxmend uninstall --apply  # 真卸载（保留 fleet 配置加 --keep-config）
+```
+
+- 删：systemd 单元（先停用）、optimize 的 sysctl 文件并**还原运行时原值**、停用 optimize 开的 fstrim、`/usr/local/bin/tuxmend`、`~/.config/tuxmend`（含 sudo 原用户那份）、`/var/lib/tuxmend`、日志。
+- **不动**：`.bak-*` 备份、init 装的软件包、防火墙/DNS/时区等已生效改动、git clone 的源码目录、其他用户的配置——报告里逐条列明。
+- 二进制文件里没有 tuxmend 标记、或单元不是 tuxmend 管理的，拒绝删，防误删别人的东西。权限不够的项会明确报出来，补 `sudo` 再跑一次即可。
+
 ## 安全原则
 
 - **默认 dry-run**：`init` / `clean` 不加 `--apply` 只出计划，不动系统。
@@ -131,6 +167,12 @@ tuxmend web                 # 网页面板（只读，127.0.0.1:8765，token 访
 tuxmend fleet               # 多机巡检（SSH 密钥，配置 ~/.config/tuxmend/fleet.json）
 tuxmend ports               # 端口巡检/扫描（只扫自己机器）
 tuxmend sg                  # 云安全组引导（阿里云/腾讯云/华为云/AWS/Oracle）
+tuxmend optimize            # 系统优化建议（dry-run，只动可逆项）
+sudo tuxmend optimize --apply
+tuxmend service             # systemd 服务状态（可选常驻）
+sudo tuxmend service install --apply
+tuxmend uninstall           # 完整卸载计划（dry-run）
+sudo tuxmend uninstall --apply
 ```
 
 买了新 VPS 的一条龙顺序：`sg` 配安全组 → `init` 初始化 → `update` 打补丁 → `dns` / `disk` / `ports` 逐项体检 → `doctor` 看结论 → 机器多了上 `fleet` + `web` 统一看。
@@ -151,6 +193,7 @@ Debian/Ubuntu（apt）、RHEL/CentOS/Rocky（dnf/yum）、Arch（pacman）；
 - [ ] 告警推送（Webhook / Telegram / 企业微信）
 - [ ] 登录地异常检测、异地登录提醒
 - [x] 更新补丁 / DNS / 磁盘 / doctor 一键体检
+- [x] optimize 系统优化（可逆）/ service systemd 可选常驻 / uninstall 完整卸载
 - [ ] 开机自启服务清单与禁用建议
 - [x] Web 面板（只读）
 - [x] fleet 多机管理 / ports 端口巡检与扫描 / sg 云安全组引导
