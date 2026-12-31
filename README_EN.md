@@ -10,7 +10,7 @@
 
 You just got a VPS, and the next step is a pile of half-remembered commands. Start with `tuxmend doctor`. It shows what is actually wrong, then tells you what to run next.
 
-tuxmend is a single Python 3 script with no third-party packages. Use it to inspect a new box, review updates, DNS, disks, and listening ports, open a local operations panel with two-step confirmation, or check several machines you already own over SSH. The repository is <https://github.com/vplkos/tuxmend>. After install the command is `tuxmend`; the source file is `linux_guardian.py`. The command-line interface itself is in Chinese.
+tuxmend is a single Python 3 script with no third-party packages. Use it to inspect a new box, review updates, DNS, disks, and listening ports, open a local operations panel with two-step confirmation, or check several machines you already own over SSH. The command-line interface itself is in Chinese.
 
 ## Quick Start
 
