@@ -199,6 +199,16 @@ def listening_ports():
             pm = re.search(r'users:\(\("([^"]+)"', line)
             if pm:
                 proc = pm.group(1)
+            pid_m = re.search(r"pid=(\d+)", line)
+            if pid_m:
+                try:
+                    raw = Path(f"/proc/{pid_m.group(1)}/cmdline").read_bytes()
+                    cmd0 = raw.split(b"\x00")[0].decode("utf-8", "ignore")
+                    base = Path(cmd0).name if cmd0 else ""
+                    if base:
+                        proc = base
+                except OSError:
+                    pass
             ports.append({"proto": proto, "port": int(port_s), "process": proc})
     # 去重
     uniq = {(p["proto"], p["port"], p["process"]): p for p in ports}
@@ -231,9 +241,30 @@ def failed_logins(limit=200):
     return count
 
 
+def _apt_lists_uninitialized():
+    """APT 软件源索引是否为空/尚未 apt update。只读。"""
+    lists = Path("/var/lib/apt/lists")
+    if not lists.is_dir():
+        return True
+    try:
+        names = os.listdir(lists)
+    except OSError:
+        return False
+    useful = [n for n in names
+              if n not in ("lock", "partial") and not n.startswith(".")]
+    if not useful:
+        return True
+    index_like = [n for n in useful
+                  if "Packages" in n or "Sources" in n or n.endswith("InRelease")
+                  or n.endswith("Release")]
+    return len(index_like) == 0
+
+
 def pending_updates():
     pm = pkg_manager()
     if pm == "apt-get":
+        if _apt_lists_uninitialized():
+            return None
         pending, _security, _pkgs = _apt_pending()
         return pending
     if pm in ("dnf", "yum"):
@@ -431,9 +462,32 @@ def audit():
     items.append({"item": "fail2ban", "status": "ok" if which("fail2ban-client") else "warn",
                   "detail": "已安装" if which("fail2ban-client") else "未安装，公网 SSH 建议装"})
     # 自动安全更新
-    auto = Path("/etc/apt/apt.conf.d/20auto-upgrades").exists() or which("dnf-automatic")
+    auto_st = auto_update_status()
+    auto = bool(auto_st.get("enabled"))
     items.append({"item": "自动安全更新", "status": "ok" if auto else "info",
-                  "detail": "已配置" if auto else "未发现 unattended-upgrades/dnf-automatic"})
+                  "detail": ("已配置" if auto else
+                             "未开启。可执行 tuxmend update --auto on，或在 Web 面板打开自动安全更新")})
+    # 暴露端口
+    try:
+        port_rep = ports_report()
+        high = port_rep.get("high_risk") or []
+        if high:
+            detail = "；".join(
+                f"{r.get('port')}/{r.get('proto')} {r.get('service') or ''} "
+                f"{(r.get('risk') or '').replace('🔴 ', '')}".strip()
+                for r in high[:6])
+            items.append({"item": "暴露端口", "status": "warn",
+                          "detail": detail + "。处理：sudo tuxmend ports 核对后，"
+                          "在安全组/防火墙关闭，或改绑 127.0.0.1"})
+        elif port_rep.get("listening"):
+            items.append({"item": "暴露端口", "status": "ok",
+                          "detail": "未发现公网高危监听"})
+        else:
+            items.append({"item": "暴露端口", "status": "info",
+                          "detail": "未取得监听端口列表"})
+    except Exception:  # noqa: BLE001
+        items.append({"item": "暴露端口", "status": "info",
+                      "detail": "端口检查失败，可手动跑 tuxmend ports"})
     # 磁盘
     for d in disk_info():
         if d["used_percent"] is not None and d["used_percent"] >= 85:
@@ -452,13 +506,15 @@ def audit():
         top = "，".join(f"{x['ip']}×{x['count']}" for x in logins["bruteforce"][:3])
         items.append({"item": "SSH 暴破", "status": "warn",
                       "detail": f"高频失败来源：{top}"})
+    elif logins.get("unreadable") or not logins.get("sources"):
+        items.append({"item": "SSH 暴破", "status": "info",
+                      "detail": logins.get("note") or "无权读取或无登录日志"})
     elif logins.get("failed_total"):
         items.append({"item": "SSH 暴破", "status": "info",
                       "detail": f"近期失败 {logins['failed_total']} 次，未达暴破阈值"})
     else:
-        items.append({"item": "SSH 暴破", "status": "ok" if logins.get("sources") else "info",
-                      "detail": "未发现高频失败来源" if logins.get("sources") else
-                                (logins.get("note") or "读不到登录日志")})
+        items.append({"item": "SSH 暴破", "status": "ok",
+                      "detail": "未发现高频失败来源"})
     if logins.get("new_ips"):
         items.append({"item": "登录来源", "status": "warn",
                       "detail": "新出现的成功登录 IP：" + ", ".join(logins["new_ips"][:8])})
@@ -466,17 +522,21 @@ def audit():
         items.append({"item": "登录来源", "status": "ok",
                       "detail": "近期成功登录 IP：" + ", ".join(logins["success_ips"][:8])})
     # 待更新
-    pu = pending_updates()
-    if pu is not None:
-        items.append({"item": "待更新软件包", "status": "warn" if pu else "ok",
-                      "detail": f"{pu} 个"})
+    if pkg_manager() == "apt-get" and _apt_lists_uninitialized():
+        items.append({"item": "待更新软件包", "status": "info",
+                      "detail": "软件源索引为空，尚未更新缓存，请先执行 apt update"})
+    else:
+        pu = pending_updates()
+        if pu is not None:
+            items.append({"item": "待更新软件包", "status": "warn" if pu else "ok",
+                          "detail": f"{pu} 个"})
     score = 100
     for it in items:
         if it["status"] == "warn":
             score -= 10
         elif it["status"] == "info":
             score -= 3
-    return {"score": max(0, score), "items": items}
+    return {"score": max(0, score), "score_label": "安全审计分", "items": items}
 
 
 # ---------- 清理 ----------
@@ -813,6 +873,8 @@ def _apt_pending():
     """(待更新数, 安全更新数, 包名列表)。优先 apt-check（一次给两个数），
     否则解析 apt list --upgradable（安全更新看源名带 -security）。只读，
     用本地已有软件源索引，不跑 apt-get update。"""
+    if _apt_lists_uninitialized():
+        return None, None, []
     rows = _apt_upgradable_rows()
     pkgs = [name for name, _suite in rows]
     security_pkgs = [name for name, suite in rows if "-security" in suite]
@@ -990,8 +1052,13 @@ def do_auto_update(enable=True, apply=False, conf_path=None, unit_dir=None):
                 f"写入 {target}：每天刷新索引并只装安全更新",
             ]
             if not which("unattended-upgrade"):
-                result["plan"].append(
-                    "未装 unattended-upgrades：改用 tuxmend-update.timer 每天跑安全更新")
+                if _systemd_running():
+                    result["plan"].append(
+                        "未装 unattended-upgrades：改用 tuxmend-update.timer 每天跑安全更新")
+                else:
+                    result["plan"].append(
+                        "当前环境未运行 systemd，且未装 unattended-upgrades，无法开启定期自动更新")
+                    result["unsupported"] = True
         else:
             result["plan"] = [f"关闭 {target} 的 Unattended-Upgrade",
                               "如有 tuxmend-update.timer 则停用"]
@@ -1004,6 +1071,11 @@ def do_auto_update(enable=True, apply=False, conf_path=None, unit_dir=None):
     if not apply:
         result["hint"] = ("dry-run，未执行。确认后：sudo tuxmend update --auto "
                           + ("on" if enable else "off") + " --apply")
+        if result.get("unsupported"):
+            result["hint"] = "当前环境无法开启定期自动安全更新（无 systemd 且缺少对应工具）"
+        elif pm in ("dnf", "yum") and not _systemd_running():
+            result["hint"] = "当前环境未运行 systemd，无法开关 dnf-automatic.timer"
+            result["unsupported"] = True
         return result
     blockers = []
     if os.geteuid() != 0:
@@ -1090,9 +1162,12 @@ def update_check():
     pm = pkg_manager()
     pending = security = None
     pkgs, note = [], ""
+    lists_empty = pm == "apt-get" and _apt_lists_uninitialized()
     if pm == "apt-get":
         pending, security, pkgs = _apt_pending()
-        note = "基于本地软件源索引，可能不是最新（apt-get update 后更准）"
+        note = ("软件源索引为空，尚未更新缓存，请先执行 apt update"
+                if lists_empty else
+                "基于本地软件源索引，可能不是最新（apt-get update 后更准）")
     elif pm in ("dnf", "yum"):
         pending, security, pkgs = _dnf_pending(pm)
         note = "基于本地缓存元数据（--cacheonly 只读），可能不是最新"
@@ -1116,6 +1191,7 @@ def update_check():
         "pending_packages": pkgs,
         "security_packages": (_apt_security_packages() if pm == "apt-get" else []),
         "auto_update": auto_update_status(),
+        "apt_lists_ready": (not lists_empty) if pm == "apt-get" else None,
     }
 
 
@@ -1162,11 +1238,18 @@ def do_update(apply=False, upgrade_all=False):
     if not apply:
         if check["pkg_manager"] == "pacman":
             result["hint"] = "pacman 请手动：pacman -Syu（不要只跑 pacman -Sy）"
+        elif check.get("apt_lists_ready") is False:
+            result["hint"] = "软件源索引为空，尚未更新缓存，请先执行 apt update，再重新检查"
+        elif (check.get("pending_updates") or 0) == 0 and not upgrade_all:
+            result["hint"] = "当前没有待更新包，无需执行 --apply"
         elif upgrade_all:
             result["hint"] = ("dry-run，未执行。全部系统更新可能短暂重启服务，"
                               "确认后：sudo tuxmend update --all --apply")
         else:
             result["hint"] = "dry-run，未执行。确认后：sudo tuxmend update --apply"
+        auto = check.get("auto_update") or {}
+        if auto and not auto.get("enabled"):
+            result["hint"] += "。自动安全更新未开启，可执行 tuxmend update --auto on"
         return result
 
     blockers = _update_blockers(check)
@@ -1257,7 +1340,10 @@ def print_update(r):
     if auto:
         print("自动安全更新：" + (auto.get("detail") or ("已开启" if auto.get("enabled") else "未开启")))
     print(f"模式：{'全部系统更新' if r.get('upgrade_all') else '仅安全补丁（推荐）'}")
-    print(f"重启 {'需要' if c['reboot']['required'] else '不需要'}：{c['reboot']['detail']}")
+    if c["reboot"]["required"]:
+        print(f"重启 需要：{c['reboot']['detail']}")
+    else:
+        print("无需重启")
     print(f"包管理锁 {'被占用' if c['lock']['locked'] else '无'}：{c['lock']['detail']}")
     d = c["disk_root"]
     if d["free"] is not None:
@@ -1578,8 +1664,14 @@ def do_dns(apply=False, servers=None, test_domains=None):
               "blockers": [], "method": method, "servers": valid,
               "backup": None, "rolled_back": False, "results": []}
     if not apply:
-        result["hint"] = (f"dry-run，未执行。确认后：sudo tuxmend dns --apply"
-                          f"（将通过 {method} 设为 {', '.join(valid)}，改前备份、失败自动回滚）")
+        warns = [f for f in check.get("findings") or [] if f.get("status") == "warn"]
+        tests = check.get("resolution_tests") or []
+        ok_count = sum(1 for t in tests if t.get("ok"))
+        if tests and ok_count == len(tests) and not warns:
+            result["hint"] = "解析正常，当前 DNS 工作正常，无需修改"
+        else:
+            result["hint"] = (f"dry-run，未执行。确认后：sudo tuxmend dns --apply"
+                              f"（将通过 {method} 设为 {', '.join(valid)}，改前备份、失败自动回滚）")
         return result
 
     blockers = list(errors)
@@ -2152,12 +2244,13 @@ def _check(name, level, detail, fix_cmd=None):
 
 def _time_sync():
     """时间同步：timedatectl 优先，chrony/ntpstat 兜底。返回一条 check。"""
-    fix = "sudo timedatectl set-ntp true   # 开启 NTP 对时；时区不对再加 " \
-          "sudo timedatectl set-timezone Asia/Shanghai"
+    systemd_ok = Path("/run/systemd/system").is_dir()
+    fix = ("sudo timedatectl set-ntp true   # 开启 NTP 对时；时区不对再加 "
+           "sudo timedatectl set-timezone Asia/Shanghai") if systemd_ok else None
     if which("timedatectl"):
-        _, out, _ = run(["timedatectl", "show", "-p", "NTPSynchronized",
-                         "-p", "NTP", "-p", "Timezone"], timeout=10)
-        props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        code, out, err = run(["timedatectl", "show", "-p", "NTPSynchronized",
+                              "-p", "NTP", "-p", "Timezone"], timeout=10)
+        props = dict(line.split("=", 1) for line in (out or "").splitlines() if "=" in line)
         if props.get("NTPSynchronized") == "yes":
             return _check("时间同步", "green",
                           f"NTP 已同步，时区 {props.get('Timezone', '未知')}")
@@ -2166,6 +2259,13 @@ def _time_sync():
                           f"NTP 未同步（NTP={props.get('NTP', '?')}，"
                           f"时区 {props.get('Timezone', '未知')}），"
                           "时间不准会影响证书、日志和定时任务", fix)
+        if not systemd_ok:
+            return _check("时间同步", "yellow",
+                          "timedatectl 已安装，但当前环境未运行 systemd/D-Bus，无法对时")
+        if code != 0:
+            return _check("时间同步", "yellow",
+                          f"timedatectl 执行失败：{(err or out or '无输出')[:120]}",
+                          fix)
     if which("chronyc"):
         code, out, _ = run(["chronyc", "tracking"], timeout=10)
         if code == 0 and "Leap status" in out:
@@ -2178,6 +2278,9 @@ def _time_sync():
         return _check("时间同步", "green" if code == 0 else "yellow",
                       (out.splitlines() or ["ntpstat 无输出"])[0],
                       None if code == 0 else fix)
+    if not systemd_ok:
+        return _check("时间同步", "yellow",
+                      "当前环境未运行 systemd，且没有 chronyc/ntpstat，无法确认对时")
     return _check("时间同步", "yellow", "没找到 timedatectl/chronyc/ntpstat，无法确认对时", fix)
 
 
@@ -2198,11 +2301,18 @@ def _doctor_from_monitor(m, checks):
             "系统负载", level,
             f"load1 {load['load1']:.2f} / {load['cpus']} 核",
             "top -o %CPU   # 看谁在吃 CPU" if level != "green" else None))
-    failed = m.get("failed_services") or []
-    checks.append(_check(
-        "systemd 服务", "yellow" if failed else "green",
-        ("失败服务：" + ", ".join(failed)) if failed else "无失败服务",
-        f"systemctl status {failed[0]}   # 看失败原因，确认后再 restart" if failed else None))
+    systemd_ok = m.get("systemd")
+    if systemd_ok is None:
+        systemd_ok = bool(which("systemctl") and Path("/run/systemd/system").is_dir())
+    if not systemd_ok:
+        checks.append(_check("systemd 服务", "yellow",
+                             "当前环境未运行 systemd，已跳过"))
+    else:
+        failed = m.get("failed_services") or []
+        checks.append(_check(
+            "systemd 服务", "yellow" if failed else "green",
+            ("失败服务：" + ", ".join(failed)) if failed else "无失败服务",
+            f"systemctl status {failed[0]}   # 看失败原因，确认后再 restart" if failed else None))
     ssh_fail = m.get("ssh_failed_logins_24h")
     if ssh_fail is not None:
         level = "red" if ssh_fail >= 1000 else "yellow" if ssh_fail >= 100 else "green"
@@ -2216,8 +2326,14 @@ def _doctor_from_update(update, m, checks):
     if update is None:  # 兜底：monitor 里的待更新数
         pu = m.get("pending_updates")
         if pu is None:
-            checks.append(_check("系统更新", "yellow", "未检查更新（update 数据未传入）",
-                                 "apt list --upgradable   # Debian/Ubuntu 手动看"))
+            if pkg_manager() == "apt-get" and _apt_lists_uninitialized():
+                checks.append(_check(
+                    "系统更新", "yellow",
+                    "软件源索引为空，尚未更新缓存，请先执行 apt update",
+                    "sudo apt-get update   # 先刷新软件源索引"))
+            else:
+                checks.append(_check("系统更新", "yellow", "未检查更新（update 数据未传入）",
+                                     "apt list --upgradable   # Debian/Ubuntu 手动看"))
         else:
             checks.append(_check("系统更新", "yellow" if pu else "green",
                                  f"{pu} 个待更新" if pu else "已是最新",
@@ -2247,10 +2363,25 @@ def _doctor_from_update(update, m, checks):
         level = "green"
     else:
         level = "yellow"
-    fix = update.get("fix_cmd") or (
-        "sudo reboot   # 挑业务低峰重启" if reboot and not pending else
-        "sudo tuxmend update --apply   # 只装安全更新，带安全门"
-        if level != "green" else None)
+    if update.get("apt_lists_ready") is False:
+        level = "yellow"
+        detail = "软件源索引为空，尚未更新缓存，请先执行 apt update"
+    elif pending == 0 and not reboot:
+        detail = "0 个待更新"
+    auto = update.get("auto_update") or {}
+    if auto and not auto.get("enabled") and level == "green":
+        level = "yellow"
+        detail += "；自动安全更新未开启"
+    fix = update.get("fix_cmd")
+    if not fix:
+        if update.get("apt_lists_ready") is False:
+            fix = "sudo apt-get update   # 先刷新软件源索引"
+        elif reboot and not pending:
+            fix = "sudo reboot   # 挑业务低峰重启"
+        elif pending:
+            fix = "sudo tuxmend update --apply   # 只装安全更新，带安全门"
+        elif auto and not auto.get("enabled"):
+            fix = "sudo tuxmend update --auto on --apply   # 或在 Web 面板打开自动安全更新"
     checks.append(_check("系统更新", level, detail, fix))
 
 
@@ -2280,9 +2411,16 @@ def _doctor_from_dns(dns, checks):
         level = "red"
     else:
         level = "yellow"
-    fix = dns.get("fix_cmd") or (
-        "tuxmend dns   # 先看诊断；修复用 sudo tuxmend dns --apply（备份+回滚）"
-        if level != "green" else None)
+    tests = dns.get("resolution_tests") or []
+    resolution_ok = bool(tests) and all(t.get("ok") for t in tests)
+    if dns.get("ok") is True or resolution_ok:
+        if not _warn:
+            level = "green"
+    fix = dns.get("fix_cmd")
+    if not fix and level != "green":
+        fix = "tuxmend dns   # 先看诊断；确认需要时再用 sudo tuxmend dns --apply（备份+回滚）"
+    if level == "green":
+        fix = None
     checks.append(_check("DNS 解析", level, detail, fix))
 
 
@@ -2321,7 +2459,7 @@ def _doctor_from_audit(a, checks):
     fw = [i for i in items if "防火墙" in i.get("item", "")]
     rest = [i for i in items if i not in ssh and i not in fw
             and not i.get("item", "").startswith("磁盘")
-            and i.get("item") not in ("待更新软件包", "systemd 失败服务")]
+            and i.get("item") not in ("待更新软件包", "systemd 失败服务", "暴露端口")]
     if ssh:
         level = max((_norm_level(i["status"]) for i in ssh),
                     key=lambda lv: {"green": 0, "yellow": 1, "red": 2}[lv])
@@ -2351,13 +2489,45 @@ def _doctor_from_audit(a, checks):
         fix = None
         if any("fail2ban" in i["item"] for i in bad):
             fix = "sudo apt-get install -y fail2ban && sudo systemctl enable --now fail2ban"
+        elif any("自动安全更新" in i["item"] for i in bad):
+            fix = "sudo tuxmend update --auto on --apply   # 或在 Web 面板打开"
         elif bad:
             fix = "跑 audit 看每项详情"
         checks.append(_check("其他安全巡检", level, detail, fix))
 
 
+def _doctor_from_ports(checks, ports_data=None):
+    try:
+        report = ports_data if isinstance(ports_data, dict) else ports_report()
+    except Exception:  # noqa: BLE001
+        checks.append(_check("暴露端口", "yellow", "端口检查失败，可手动跑 tuxmend ports"))
+        return
+    high = report.get("high_risk") or []
+    if high:
+        detail = "；".join(
+            f"{r.get('port')}/{r.get('proto')} {r.get('service') or ''} "
+            f"{(r.get('risk') or '').replace('🔴 ', '')}".strip()
+            for r in high[:6])
+        checks.append(_check(
+            "暴露端口", "red", detail,
+            "sudo tuxmend ports   # 核对后在安全组/防火墙关闭高危端口，或改绑 127.0.0.1"))
+        return
+    warns = [r for r in (report.get("listening") or []) if r.get("risk_level") == "warn"]
+    if warns:
+        detail = "；".join(f"{r.get('port')}/{r.get('proto')} {r.get('risk') or ''}"
+                          for r in warns[:6])
+        checks.append(_check("暴露端口", "yellow", detail,
+                             "sudo tuxmend ports   # 核对这些监听是否必须对公网"))
+    else:
+        checks.append(_check("暴露端口", "green", "未发现公网高危监听"))
+
+
 def _doctor_from_logins(report, checks):
     if not report:
+        return
+    if report.get("unreadable"):
+        checks.append(_check("登录日志", "yellow",
+                             report.get("note") or "无权读取或无登录日志"))
         return
     if report.get("bruteforce"):
         top = "，".join(f"{x['ip']}×{x['count']}" for x in report["bruteforce"][:5])
@@ -2375,7 +2545,8 @@ def _doctor_from_logins(report, checks):
             "近期成功登录 IP：" + ", ".join(report["success_ips"][:8])))
 
 
-def doctor(update=None, dns=None, disk=None, monitor_data=None, audit_data=None):
+def doctor(update=None, dns=None, disk=None, monitor_data=None, audit_data=None,
+           ports_data=None):
     """一键体检：汇总成扎啤版红黄绿 + 每条可复制修复命令 + 总分。
 
     update/dns/disk 传对应模块的 dict（约定见本节顶部注释）；
@@ -2402,7 +2573,17 @@ def doctor(update=None, dns=None, disk=None, monitor_data=None, audit_data=None)
     _doctor_from_dns(dns, checks)
     checks.append(_time_sync())
     _doctor_from_audit(a, checks)
+    _doctor_from_ports(checks, ports_data)
     _doctor_from_logins(logins_report(), checks)
+    try:
+        opt = optimize_report()
+        n = len(opt.get("suggestions") or [])
+        if n:
+            checks.append(_check("系统优化", "yellow", f"{n} 项可做可逆优化"))
+        else:
+            checks.append(_check("系统优化", "green", "当前没有待应用的优化项"))
+    except Exception:  # noqa: BLE001
+        checks.append(_check("系统优化", "yellow", "优化项检查失败，可手动跑 tuxmend optimize --list"))
 
     counts = {lv: sum(1 for c in checks if c["level"] == lv)
               for lv in ("green", "yellow", "red")}
@@ -2423,14 +2604,18 @@ def doctor(update=None, dns=None, disk=None, monitor_data=None, audit_data=None)
         "level": level, "conclusion": conclusion,
         "counts": counts, "checks": checks,
         "audit_score": a.get("score"),
+        "score_label": "综合健康分",
+        "audit_score_label": "安全审计分",
         "note": "只读体检，未执行任何修复；修复命令请逐条确认后手动复制执行",
     }
 
 
 def print_doctor(r):
     mark = {"green": "🟢", "yellow": "🟡", "red": "🔴"}
-    print(f"{mark.get(r['level'], '⚪')} 一键体检 {r['score']}/100（{r['grade']} 级）"
+    print(f"{mark.get(r['level'], '⚪')} 一键体检 综合健康分 {r['score']}/100（{r['grade']} 级）"
           f"  🟢{r['counts']['green']} 🟡{r['counts']['yellow']} 🔴{r['counts']['red']}")
+    if r.get("audit_score") is not None:
+        print(f"安全审计分 {r['audit_score']}/100")
     print(r["conclusion"])
     for c in r["checks"]:
         print(f"{mark.get(c['level'], '⚪')} {c['name']}：{c['detail']}")
@@ -2708,7 +2893,7 @@ def ports_report(scan_host=None, port_spec=None):
     high = [r for r in listening if r["risk_level"] == "high"]
     if high:
         warnings.append("有 " + str(len(high)) + " 个高危端口监听在所有网卡/公网 IP 上，"
-                        "安全组或防火墙一旦放行即公网可达，见下方 🔴 行")
+                        "安全组或防火墙一旦放行即公网可达")
     scan = None
     if scan_host:
         host = str(scan_host).strip()
@@ -3451,17 +3636,39 @@ def _parse_last_output(text, success):
                 break
 
 
+def _login_source_status(path):
+    p = Path(path)
+    if not p.exists():
+        return "missing"
+    try:
+        p.open("rb").close()
+        return "ok"
+    except PermissionError:
+        return "denied"
+    except OSError:
+        return "denied"
+
+
 def logins_report():
     """只读汇总近期成功登录 IP、新出现 IP、SSH 失败高频来源。"""
     failed, success = {}, set()
     sources = []
+    denied = []
     if which("journalctl"):
-        _, out, _ = run(["journalctl", "-u", "ssh", "-u", "sshd",
-                         "--since", "-7d", "--no-pager", "-q"], timeout=20)
+        code, out, err = run(["journalctl", "-u", "ssh", "-u", "sshd",
+                              "--since", "-7d", "--no-pager", "-q"], timeout=20)
+        blob = (out or "") + "\n" + (err or "")
         if out:
             _parse_login_blob(out, failed, success)
             sources.append("journalctl")
+        elif code != 0 and ("permission" in blob.lower() or "denied" in blob.lower()
+                            or "not permitted" in blob.lower()):
+            denied.append("journalctl")
     for path in ("/var/log/auth.log", "/var/log/secure"):
+        status = _login_source_status(path)
+        if status == "denied":
+            denied.append(path)
+            continue
         text = _read_text_tail(path)
         if text:
             _parse_login_blob(text, failed, success)
@@ -3480,20 +3687,26 @@ def logins_report():
     new_ips = [ip for ip in success_ips
                if _is_ip(ip) and ipaddress.ip_address(ip).is_global]
     note = None
-    if not sources:
-        note = "读不到 journalctl / auth.log / secure / last，无法分析登录"
+    unreadable = not sources
+    if unreadable:
+        note = "无权读取或无登录日志"
     return {
         "sources": sources,
         "success_ips": success_ips,
         "new_ips": new_ips,
         "failed_by_ip": failed,
-        "failed_total": sum(failed.values()),
+        "failed_total": None if unreadable else sum(failed.values()),
         "bruteforce": bruteforce,
         "note": note,
+        "unreadable": unreadable,
+        "denied": denied,
     }
 
 
 def print_logins(r):
+    if r.get("unreadable") or (r.get("note") and not r.get("sources")):
+        print(r.get("note") or "无权读取或无登录日志")
+        return
     if r.get("note"):
         print(r["note"])
     print("成功登录 IP：" + (", ".join(r.get("success_ips") or []) or "无"))
@@ -3679,7 +3892,7 @@ def do_optimize_restore(apply=False, sysctl_file=None, state_dir=None,
     result = {"applied": False, "plan": [], "results": [], "error": None}
     try:
         state = _state_load(state_dir)
-    except ValueError as e:
+    except (ValueError, OSError) as e:
         result["error"] = str(e)
         return result
     originals = state.get("sysctl_originals") or {}
@@ -3844,8 +4057,13 @@ def do_timezone(zone=None, apply=False):
         return result
     result["plan"] = [f"timedatectl set-timezone {zone}"]
     result["target"] = zone
+    if not _systemd_running():
+        result["plan"].append("当前环境未运行 systemd，timedatectl 不可用，无法改时区")
+        result["unsupported"] = True
     if not apply:
         result["hint"] = f"dry-run，未执行。确认后：sudo tuxmend tz set {zone} --apply"
+        if result.get("unsupported"):
+            result["hint"] = "当前环境未运行 systemd，无法通过 timedatectl 改时区"
         return result
     if os.geteuid() != 0:
         result.update(refused=True, error="需要 root：sudo tuxmend tz set <时区> --apply")
@@ -3869,9 +4087,14 @@ def do_ntp(enable=True, apply=False):
     result = {"applied": False, "current": current, "enable": bool(enable),
               "plan": [f"timedatectl set-ntp {flag}"], "results": [],
               "error": None, "refused": False}
+    if not _systemd_running():
+        result["plan"].append("当前环境未运行 systemd，timedatectl 不可用，无法开关 NTP")
+        result["unsupported"] = True
     if not apply:
         result["hint"] = ("dry-run，未执行。确认后：sudo tuxmend tz ntp "
                           + ("on" if enable else "off") + " --apply")
+        if result.get("unsupported"):
+            result["hint"] = "当前环境未运行 systemd，无法通过 timedatectl 开关 NTP"
         return result
     if os.geteuid() != 0:
         result.update(refused=True, error="需要 root：sudo tuxmend tz ntp on --apply")
@@ -3900,15 +4123,24 @@ def do_hostname(name=None, apply=False):
     except ValueError as e:
         result.update(refused=True, error=str(e))
         return result
-    result["plan"] = [f"hostnamectl set-hostname {name}"]
+    if _systemd_running() and which("hostnamectl"):
+        result["plan"] = [f"hostnamectl set-hostname {name}"]
+    elif which("hostname"):
+        result["plan"] = [f"hostname {name}"]
+        result["plan"].append("当前环境未运行 systemd，改用 hostname 命令")
+    else:
+        result["plan"] = ["当前环境没有 hostnamectl/hostname，无法改主机名"]
+        result["unsupported"] = True
     result["target"] = name
     if not apply:
         result["hint"] = f"dry-run，未执行。确认后：sudo tuxmend hostname set {name} --apply"
+        if result.get("unsupported"):
+            result["hint"] = "当前环境无法改主机名"
         return result
     if os.geteuid() != 0:
         result.update(refused=True, error="需要 root：sudo tuxmend hostname set <名字> --apply")
         return result
-    if which("hostnamectl"):
+    if which("hostnamectl") and _systemd_running():
         code, out, err = run(["hostnamectl", "set-hostname", name], timeout=15)
         cmd = f"hostnamectl set-hostname {name}"
     elif which("hostname"):
@@ -4189,9 +4421,25 @@ def _probe_url(url, timeout=5):
             code = getattr(resp, "status", 200)
         ms = int((time.monotonic() - start) * 1000)
         return {"ok": 200 <= int(code) < 400, "ms": ms, "code": int(code), "url": url}
+    except urllib.error.HTTPError as e:
+        ms = int((time.monotonic() - start) * 1000)
+        return {"ok": False, "ms": ms, "code": int(e.code),
+                "error": f"HTTP {e.code}", "url": url}
+    except urllib.error.URLError as e:
+        ms = int((time.monotonic() - start) * 1000)
+        reason = getattr(e, "reason", e)
+        text = str(reason)
+        if "timed out" in text.lower() or isinstance(reason, TimeoutError):
+            err = "超时"
+        else:
+            err = f"连接失败：{text}"
+        return {"ok": False, "ms": ms, "error": err, "url": url}
+    except TimeoutError:
+        ms = int((time.monotonic() - start) * 1000)
+        return {"ok": False, "ms": ms, "error": "超时", "url": url}
     except Exception as e:  # noqa: BLE001
         ms = int((time.monotonic() - start) * 1000)
-        return {"ok": False, "ms": ms, "error": type(e).__name__, "url": url}
+        return {"ok": False, "ms": ms, "error": f"{type(e).__name__}: {e}", "url": url}
 
 
 def _mirror_probe_url(family, mirror_name, osr=None):
@@ -4279,9 +4527,32 @@ def do_mirror_set(name, apply=False, sources_list=None, sources_d=None,
         else:
             new, n = rewrite_yum_repo(text, family, name)
         planned.append((path, text, new, n))
+        before_uris, after_uris = [], []
+        if family in ("ubuntu", "debian"):
+            if path.name.endswith(".sources"):
+                for stanza in parse_deb822(text):
+                    before_uris.extend(u for u in _deb822_uris(stanza) if is_main_apt_uri(u))
+                for stanza in parse_deb822(new):
+                    after_uris.extend(u for u in _deb822_uris(stanza) if is_main_apt_uri(u))
+            else:
+                before_uris = [r["uri"] for r in parse_sources_list(text) if r.get("main")]
+                after_uris = [r["uri"] for r in parse_sources_list(new) if r.get("main")]
         result["plan"].append(f"{path}：改 {n} 处主源 -> {name}")
+        pairs = list(zip(before_uris, after_uris or before_uris))
+        if not pairs and before_uris:
+            pairs = [(u, MIRROR_APT_BASE.get(family, {}).get(name, name)) for u in before_uris]
+        for old_u, new_u in pairs:
+            result["plan"].append(f"  {old_u} -> {new_u}")
         if n:
             result["changed_files"].append(str(path))
+    try:
+        probe = _probe_url(_mirror_probe_url(family, name), timeout=4)
+        result["reachability"] = probe
+        if not probe.get("ok"):
+            result["plan"].append(
+                f"警告：目标镜像当前不可达（{probe.get('error') or '未知原因'}）")
+    except Exception:  # noqa: BLE001
+        result["plan"].append("警告：目标镜像连通性检查失败")
     if not apply:
         result["hint"] = f"dry-run，未执行。确认后：sudo tuxmend mirror set {name} --apply"
         return result
@@ -4338,7 +4609,10 @@ def print_mirror(r):
         for item in rows:
             if "name" in item and "ms" in item:
                 flag = "通" if item.get("ok") else "不通"
-                print(f"  {item['name']:10} {flag}  {item.get('ms')} ms  {item.get('url')}")
+                reason = ""
+                if not item.get("ok"):
+                    reason = "  " + (item.get("error") or (f"HTTP {item['code']}" if item.get("code") else "未知原因"))
+                print(f"  {item['name']:10} {flag}  {item.get('ms')} ms  {item.get('url')}{reason}")
         if r.get("recommended"):
             print(f"推荐：{r['recommended']}（延迟最低且连通）")
         if r.get("error"):
@@ -4455,8 +4729,20 @@ def _web_doctor_cached(server, refresh=False):
 
 def _web_safe_actions_for_check(check):
     name = str((check or {}).get("name") or "")
-    if name == "系统更新" and check.get("level") != "green":
+    level = (check or {}).get("level")
+    detail = str((check or {}).get("detail") or "")
+    if name == "系统更新" and level != "green":
+        if "自动安全更新未开启" in detail and "待更新" not in detail.split("；")[0]:
+            return "auto_update_on"
         return "update"
+    if name == "磁盘" and level != "green":
+        return "clean"
+    if name == "时间同步" and level != "green":
+        return "ntp_on"
+    if name == "其他安全巡检" and "自动安全更新" in detail:
+        return "auto_update_on"
+    if name == "系统优化" and level != "green":
+        return "optimize"
     return None
 
 
@@ -4828,9 +5114,13 @@ _WEB_JS = r"""
         var li = el('li');
         li.appendChild(el('strong', null, ch.name || ''));
         li.appendChild(document.createTextNode('：' + (ch.detail || '')));
-        if (ch.fix_cmd) li.appendChild(el('code', null, ch.fix_cmd));
+        var lockout = /SSH|防火墙/.test(ch.name || '');
+        if (ch.fix_cmd && (readonly || lockout || !ch.web_action)) li.appendChild(el('code', null, ch.fix_cmd));
         if (!readonly && ch.web_action){
-          var b = el('button', 'btn', '预览并修复');
+          var labels = {clean:'预览并清理', update:'预览并打安全补丁', optimize:'预览并优化',
+                        ntp_on:'预览并开启 NTP', auto_update_on:'预览并开启自动更新',
+                        mirror_set:'预览并换源', tz_set:'预览并改时区'};
+          var b = el('button', 'btn', labels[ch.web_action] || '预览并修复');
           b.onclick = function(){ preview(ch.web_action); };
           li.appendChild(b);
         }
@@ -4935,7 +5225,13 @@ _WEB_JS = r"""
       dk.textContent = info.available ? ('Docker 悬空镜像 ' + (info.dangling_count||0) + ' 个，构建缓存可单独清理') : (info.note || '');
     }).catch(function(){});
     api('/api/logins').then(function(d){
-      document.getElementById('login-sum').textContent =
+      var box = document.getElementById('login-sum');
+      if (!box) return;
+      if (d.unreadable || !(d.sources||[]).length){
+        box.textContent = d.note || '无权读取或无登录日志';
+        return;
+      }
+      box.textContent =
         '成功 IP ' + ((d.success_ips||[]).join(', ') || '无') +
         '；暴破 ' + ((d.bruteforce||[]).map(function(x){return x.ip+'×'+x.count;}).join(', ') || '无');
     }).catch(function(){});
@@ -4980,9 +5276,14 @@ def _web_render_home(doc, mon, ports, session=None):
         ch = dict(ch)
         if action:
             ch["web_action"] = action
-        fix = f"<code>{esc(ch.get('fix_cmd'))}</code>" if ch.get("fix_cmd") else ""
+        lockout = ("SSH" in str(ch.get("name") or "")) or ("防火墙" in str(ch.get("name") or ""))
+        show_cmd = ch.get("fix_cmd") and (lockout or not action or session.get("readonly"))
+        fix = f"<code>{esc(ch.get('fix_cmd'))}</code>" if show_cmd else ""
+        btn = ""
+        if action and not session.get("readonly"):
+            btn = f' <button class="btn" data-action="{esc(action)}" type="button">预览并处理</button>'
         checks_html.append(
-            f'<li><strong>{esc(ch.get("name"))}</strong>：{esc(ch.get("detail"))}{fix}</li>')
+            f'<li><strong>{esc(ch.get("name"))}</strong>：{esc(ch.get("detail"))}{fix}{btn}</li>')
     mem = mon.get("memory") or {}
     mem_pct = _web_pct(mem.get("used_percent"))
     readonly = "1" if session.get("readonly") else "0"
@@ -5027,7 +5328,8 @@ def _web_render_home(doc, mon, ports, session=None):
 <button class="ghost" data-tab="audit" type="button">审计</button>
 </div>
 <section class="card" data-panel="doctor">
-<div><span id="score" class="score {level}">{esc(doc.get("score", "?"))}</span><small>/100</small></div>
+<div><span id="score" class="score {level}">{esc(doc.get("score", "?"))}</span><small>/100 综合健康分</small></div>
+<div class="muted">安全审计分 {esc(doc.get("audit_score") if doc.get("audit_score") is not None else "未知")}/100</div>
 <div id="conclusion">{esc(doc.get("conclusion"))}</div>
 <p><button class="btn" id="refresh" type="button">刷新体检</button></p>
 <ul class="checks" id="checks">{''.join(checks_html)}</ul>
@@ -5509,14 +5811,44 @@ def _read_sysctl(key):
         return None
 
 
-def _state_load(state_dir=None):
-    """状态文件不存在返回 {}；存在但损坏/读不了抛 ValueError（不能当空状态覆盖原记录）。"""
-    p = Path(state_dir or STATE_DIR) / "state.json"
-    if not p.exists():
-        return {}
+def _user_state_dir():
+    return Path.home() / ".config" / "tuxmend"
+
+
+def _state_dir_for_read(state_dir=None):
+    """读状态：显式目录优先；普通用户读不了 root 的 /var/lib/tuxmend 时回退到用户目录。"""
+    if state_dir:
+        return Path(state_dir)
+    if os.geteuid() == 0:
+        return STATE_DIR
+    sys_dir = STATE_DIR
     try:
-        data = json.loads(p.read_text())
-    except (OSError, ValueError) as e:
+        if sys_dir.is_dir() and os.access(sys_dir, os.R_OK | os.X_OK):
+            state = sys_dir / "state.json"
+            if not state.exists() or os.access(state, os.R_OK):
+                return sys_dir
+    except OSError:
+        pass
+    return _user_state_dir()
+
+
+def _state_load(state_dir=None):
+    """状态文件不存在或无权读取时返回 {}；存在但损坏抛 ValueError（不能当空状态覆盖原记录）。"""
+    d = _state_dir_for_read(state_dir)
+    p = d / "state.json"
+    try:
+        if not p.exists():
+            return {}
+        raw = p.read_text()
+    except PermissionError:
+        return {}
+    except OSError as e:
+        if getattr(e, "errno", None) in (1, 13):
+            return {}
+        raise ValueError(f"状态文件 {p} 损坏或读不了：{e}；拒绝继续，防覆盖恢复记录") from e
+    try:
+        data = json.loads(raw)
+    except ValueError as e:
         raise ValueError(f"状态文件 {p} 损坏或读不了：{e}；拒绝继续，防覆盖恢复记录") from e
     if not isinstance(data, dict):
         raise ValueError(f"状态文件 {p} 内容异常；拒绝继续")
@@ -5599,7 +5931,7 @@ def _tuxmend_swap_info(swap_path=None, fstab=None, state_dir=None):
         marked = False
     try:
         state = _state_load(state_dir)
-    except ValueError:
+    except (ValueError, OSError):
         state = {}
     recorded = (state.get("swapfile") or {}) if isinstance(state.get("swapfile"), dict) else {}
     ours = bool(marked and recorded.get("created_by_tuxmend")
@@ -5701,18 +6033,34 @@ def optimize_report(journald_file=None, swap_path=None, fstab=None, state_dir=No
 
     filemax = _read_sysctl("fs.file-max")
     fastopen = _read_sysctl("net.ipv4.tcp_fastopen")
-    filemax_ok = filemax and filemax.isdigit() and int(filemax) >= 1048576
-    fastopen_ok = fastopen and fastopen.isdigit() and int(fastopen) >= 3
+    filemax_ok = bool(filemax and filemax.isdigit() and int(filemax) >= 1048576)
+    fastopen_ok = bool(fastopen and fastopen.isdigit() and int(fastopen) >= 3)
     if filemax is None and fastopen is None:
         add("文件描述符与网络", None, "file-max=1048576 tcp_fastopen=3", "info",
             "读不到，跳过", item_id="filemax")
     elif filemax_ok and fastopen_ok:
         add("文件描述符与网络", f"file-max={filemax} fastopen={fastopen}",
-            "已达标", "ok", "打开文件数和 TCP Fast Open 已够用", item_id="filemax")
+            "已达标，保持原值不变", "ok",
+            "fs.file-max 已达标，保持原值不变；TCP Fast Open 已够用",
+            item_id="filemax")
     else:
-        add("文件描述符与网络", f"file-max={filemax} fastopen={fastopen}",
-            "file-max=1048576 tcp_fastopen=3", "suggest",
-            "提高可同时打开的文件数，并打开 TCP Fast Open，改前记录原值",
+        current_bits = []
+        target_bits = []
+        if filemax_ok:
+            current_bits.append(f"file-max={filemax}（已达标，保持原值不变）")
+        elif filemax is not None:
+            current_bits.append(f"file-max={filemax}")
+            target_bits.append("file-max=1048576")
+        if fastopen_ok:
+            current_bits.append(f"fastopen={fastopen}（已达标，保持原值不变）")
+        elif fastopen is not None:
+            current_bits.append(f"fastopen={fastopen}")
+            target_bits.append("tcp_fastopen=3")
+        add("文件描述符与网络",
+            " ".join(current_bits) or f"file-max={filemax} fastopen={fastopen}",
+            " ".join(target_bits) or "仅调整未达标项",
+            "suggest",
+            "只改尚未达标的项；已达标的 fs.file-max 保持原值不变",
             "sysctl:fs.file-max", item_id="filemax",
             plain="网站或数据库同时连接多时更不容易报“打开文件过多”。可还原。")
 
@@ -6220,8 +6568,10 @@ def print_service(r):
         st = r["status"]
         print(f"systemd：{'在跑' if st['systemd'] else '未运行'}；{st['note']}")
         for u in st["units"]:
-            print(f"{u['unit']}：{'已装' if u['installed'] else '未装'}"
-                  f" enabled={u['enabled']} active={u['active']}")
+            line = f"{u['unit']}：{'已装' if u['installed'] else '未装'}"
+            if st.get("systemd"):
+                line += f" enabled={u['enabled']} active={u['active']}"
+            print(line)
     for line in r.get("plan", []):
         print(f"计划：{line}")
     if r.get("error"):
@@ -6490,18 +6840,26 @@ def print_uninstall(r):
 def print_monitor(m):
     print(f"主机 {m['host']}  {m['os']}  内核 {m['kernel']}  {m['time']}")
     ld = m["load"]
-    print(f"负载 {ld['load1']}/{ld['load5']}/{ld['load15']}  CPU {ld['cpus']} 核")
+    def _fmt_load(v):
+        try:
+            return f"{float(v):.2f}"
+        except (TypeError, ValueError):
+            return "?"
+    print(f"负载 {_fmt_load(ld['load1'])}/{_fmt_load(ld['load5'])}/{_fmt_load(ld['load15'])}  CPU {ld['cpus']} 核")
     mem = m["memory"]
     if mem:
         print(f"内存 已用 {mem['used_percent']}%  可用 {human(mem['available'])}/{human(mem['total'])}")
     for d in m["disks"]:
         print(f"磁盘 {d['mount']}  已用 {d['used_percent']}%  剩余 {human(d['free'])}")
-    ports = ", ".join(f"{p['port']}/{p['proto']}" + (f"({p['process']})" if p["process"] else "")
-                      for p in m["listening"])
     if not which("ss"):
         print("监听端口 查不到（缺少 ss，安装 iproute2 后重试）")
+    elif not m["listening"]:
+        print("监听端口 无")
     else:
-        print(f"监听端口 {ports or '无'}")
+        print("监听端口：")
+        for p in m["listening"]:
+            proc = f"  {p['process']}" if p.get("process") else ""
+            print(f"  {p['port']}/{p['proto']}{proc}")
     if m.get("failed_services_note"):
         print(m["failed_services_note"])
     else:
@@ -6512,7 +6870,7 @@ def print_monitor(m):
 
 
 def print_audit(a):
-    print(f"安全评分 {a['score']}/100")
+    print(f"安全审计分 {a['score']}/100")
     mark = {"ok": "✓", "warn": "!", "info": "i"}
     for it in a["items"]:
         print(f"[{mark.get(it['status'], '?')}] {it['item']}：{it['detail']}")

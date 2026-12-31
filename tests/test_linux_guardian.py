@@ -918,3 +918,275 @@ def test_cli_060_help_and_dry_run(capsys):
     except SystemExit as e:
         assert e.code == 0
     assert lg.VERSION == "0.6.0"
+
+
+def test_optimize_preview_survives_unreadable_root_state(tmp_path, monkeypatch):
+    locked = tmp_path / "var-lib-tuxmend"
+    locked.mkdir()
+    (locked / "state.json").write_text("{}", encoding="utf-8")
+    locked.chmod(0o700)
+    (locked / "state.json").chmod(0o600)
+    locked.chmod(0o000)
+    monkeypatch.setattr(lg, "STATE_DIR", locked)
+    monkeypatch.setattr(lg.os, "geteuid", lambda: 1000)
+    try:
+        report = lg.optimize_report()
+        assert report["items"]
+        dry = lg.do_optimize(apply=False)
+        assert dry["applied"] is False
+        restore = lg.do_optimize_restore(apply=False)
+        assert restore.get("error") in (None, "")
+        listed = lg.main(["optimize", "--list"])
+        assert listed == 0
+    finally:
+        locked.chmod(0o700)
+
+
+def test_web_optimize_api_survives_unreadable_state(tmp_path, monkeypatch):
+    import threading
+    import urllib.request
+
+    locked = tmp_path / "root-state"
+    locked.mkdir()
+    locked.chmod(0o000)
+    monkeypatch.setattr(lg, "STATE_DIR", locked)
+    s = lg.make_web_server("127.0.0.1", 0, token="t")
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{s.server_address[1]}/api/optimize",
+            headers={"X-Tuxmend-Token": "t"})
+        body = json_load(urllib.request.urlopen(req).read())
+        assert "report" in body
+        assert body["report"]["items"]
+    finally:
+        s.shutdown()
+        locked.chmod(0o700)
+
+
+def test_empty_apt_lists_not_all_clear(monkeypatch):
+    monkeypatch.setattr(lg, "pkg_manager", lambda: "apt-get")
+    monkeypatch.setattr(lg, "_apt_lists_uninitialized", lambda: True)
+    assert lg.pending_updates() is None
+    pending, security, pkgs = lg._apt_pending()
+    assert pending is None and security is None and pkgs == []
+    check = lg.update_check()
+    assert check["apt_lists_ready"] is False
+    assert "软件源索引为空" in (check.get("note") or "")
+    dry = lg.do_update(apply=False)
+    assert "--apply" not in (dry.get("hint") or "")
+    assert "apt update" in (dry.get("hint") or "")
+    checks = []
+    lg._doctor_from_update(check, {}, checks)
+    assert checks[0]["level"] == "yellow"
+    assert "软件源索引为空" in checks[0]["detail"]
+    items = {i["item"]: i for i in lg.audit()["items"]}
+    assert items["待更新软件包"]["status"] != "ok"
+    assert "apt update" in items["待更新软件包"]["detail"]
+
+
+def test_update_dry_run_zero_pending_does_not_suggest_apply(monkeypatch):
+    monkeypatch.setattr(lg, "update_check", lambda: {
+        "pkg_manager": "apt-get", "pending_updates": 0, "security_updates": 0,
+        "pending_packages": [], "security_packages": [],
+        "pending_packages_sample": [], "note": "",
+        "reboot": {"required": False, "packages": [], "detail": "不需要重启"},
+        "kernel_running": "test", "lock": {"locked": False, "detail": "无锁"},
+        "disk_root": {"free": 10, "used_percent": 1, "total": 20, "path": "/"},
+        "disk_boot": None, "unattended_upgrade_installed": False,
+        "auto_update": {"enabled": True}, "apt_lists_ready": True,
+    })
+    dry = lg.do_update(apply=False)
+    assert "确认后" not in (dry.get("hint") or "")
+    assert "无需执行" in (dry.get("hint") or "")
+
+
+def test_nonsystemd_doctor_and_settings(monkeypatch):
+    monkeypatch.setattr(lg, "which", lambda name: name == "timedatectl")
+    monkeypatch.setattr(lg, "_systemd_running", lambda: False)
+    checks = []
+    lg._doctor_from_monitor({"systemd": False, "failed_services": [], "memory": {}, "load": {}}, checks)
+    systemd = next(c for c in checks if c["name"] == "systemd 服务")
+    assert "未运行 systemd" in systemd["detail"]
+    assert systemd["level"] != "green"
+    monkeypatch.setattr(lg, "run", lambda cmd, timeout=15: (1, "", "Failed to connect to bus"))
+    sync = lg._time_sync()
+    assert "timedatectl 已安装" in sync["detail"] or "未运行 systemd" in sync["detail"]
+    assert not (sync.get("fix_cmd") or "").startswith("sudo timedatectl")
+    tz = lg.do_timezone("Asia/Shanghai", apply=False)
+    assert any("systemd" in x for x in tz.get("plan") or [])
+    ntp = lg.do_ntp(True, apply=False)
+    assert ntp.get("unsupported") or any("systemd" in x for x in ntp.get("plan") or [])
+    host = lg.do_hostname("web-01", apply=False)
+    assert host["plan"]
+    monkeypatch.setattr(lg, "pkg_manager", lambda: "apt-get")
+    auto = lg.do_auto_update(True, apply=False)
+    assert auto.get("plan")
+    assert auto.get("unsupported") or any("systemd" in x for x in auto.get("plan") or [])
+
+
+def test_doctor_and_audit_surface_critical_ports(monkeypatch):
+    fake = {
+        "listening": [{"port": 2375, "proto": "tcp", "service": "docker",
+                       "risk_level": "high",
+                       "risk": "Docker 未加密 API 公网暴露"}],
+        "high_risk": [{"port": 2375, "proto": "tcp", "service": "docker",
+                       "risk_level": "high",
+                       "risk": "Docker 未加密 API 公网暴露"}],
+        "warnings": [],
+    }
+    monkeypatch.setattr(lg, "ports_report", lambda scan_host=None, port_spec=None: fake)
+    items = {i["item"]: i for i in lg.audit()["items"]}
+    assert "暴露端口" in items
+    assert items["暴露端口"]["status"] == "warn"
+    assert "2375" in items["暴露端口"]["detail"]
+    assert lg.audit()["score_label"] == "安全审计分"
+    doc = lg.doctor(
+        update={"pending_updates": 0, "security_updates": 0, "apt_lists_ready": True,
+                "auto_update": {"enabled": True},
+                "reboot": {"required": False}},
+        dns={"ok": True, "effective_nameservers": ["1.1.1.1"],
+             "resolution_tests": [{"ok": True}]},
+        disk={"level": "green", "conclusion": "ok", "findings": [], "suggestions": []},
+        monitor_data={"memory": {}, "load": {}, "disks": [], "systemd": True,
+                      "pending_updates": 0},
+        audit_data={"items": [], "score": 90},
+        ports_data=fake,
+    )
+    port_check = next(c for c in doc["checks"] if c["name"] == "暴露端口")
+    assert port_check["level"] == "red"
+    assert "2375" in port_check["detail"]
+    assert doc["score_label"] == "综合健康分"
+    assert doc["audit_score_label"] == "安全审计分"
+
+
+def test_mirror_probe_http_reason_and_set_preview(tmp_path, monkeypatch):
+    import urllib.error
+
+    def boom(req, timeout=5):
+        raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", hdrs=None, fp=None)
+
+    monkeypatch.setattr(lg.urllib.request, "urlopen", boom)
+    probe = lg._probe_url("https://example.invalid/Release", timeout=1)
+    assert probe["ok"] is False
+    assert probe["error"] == "HTTP 403"
+
+    sources = tmp_path / "sources.list"
+    sources.write_text("deb http://deb.debian.org/debian trixie main\n", encoding="utf-8")
+    sources_d = tmp_path / "sources.list.d"
+    sources_d.mkdir()
+    monkeypatch.setattr(lg, "_probe_url", lambda url, timeout=5: {
+        "ok": False, "ms": 12, "error": "HTTP 403", "url": url})
+    preview = lg.do_mirror_set("tuna", apply=False, sources_list=str(sources),
+                               sources_d=str(sources_d), family="debian")
+    plan = "\n".join(preview["plan"])
+    assert "deb.debian.org/debian" in plan
+    assert "mirrors.tuna.tsinghua.edu.cn/debian" in plan
+    assert "->" in plan
+    assert "不可达" in plan and "HTTP 403" in plan
+
+
+def test_filemax_preview_keeps_higher_value(monkeypatch):
+    monkeypatch.setattr(lg, "_read_sysctl", lambda key: {
+        "fs.file-max": "9223372036854775807",
+        "net.ipv4.tcp_fastopen": "1",
+        "vm.swappiness": "10",
+        "net.core.somaxconn": "1024",
+        "net.ipv4.tcp_congestion_control": "cubic",
+        "net.ipv4.tcp_available_congestion_control": "cubic",
+        "net.core.default_qdisc": "fq_codel",
+    }.get(key))
+    report = lg.optimize_report()
+    item = next(i for i in report["items"] if i.get("id") == "filemax")
+    assert "已达标，保持原值不变" in str(item["current"]) + str(item["recommended"]) + item["detail"]
+    assert "1048576" not in str(item["recommended"])
+    assert "tcp_fastopen=3" in str(item["recommended"])
+
+
+def test_logins_dns_autoupdate_hints(monkeypatch, capsys):
+    monkeypatch.setattr(lg, "which", lambda name: False)
+    monkeypatch.setattr(lg, "_login_source_status", lambda path: "denied")
+    report = lg.logins_report()
+    assert report["unreadable"] is True
+    assert report["note"] == "无权读取或无登录日志"
+    assert report["failed_total"] is None
+    lg.print_logins(report)
+    out = capsys.readouterr().out
+    assert "无权读取或无登录日志" in out
+    assert "0 次" not in out
+
+    checks = []
+    lg._doctor_from_dns({"ok": True, "effective_nameservers": ["1.1.1.1"],
+                         "resolution_tests": [{"ok": True, "domain": "example.com"}]},
+                        checks)
+    assert checks[0]["level"] == "green"
+    assert not checks[0].get("fix_cmd")
+
+    monkeypatch.setattr(lg, "update_check", lambda: {
+        "pkg_manager": "apt-get", "pending_updates": 0, "security_updates": 0,
+        "pending_packages": [], "note": "",
+        "reboot": {"required": False, "detail": "不需要重启"},
+        "kernel_running": "x", "lock": {"locked": False, "detail": "无锁"},
+        "disk_root": {"free": 10, "used_percent": 1},
+        "auto_update": {"enabled": False, "detail": "未开启"},
+        "apt_lists_ready": True, "unattended_upgrade_installed": False,
+        "disk_boot": None, "pending_packages_sample": [],
+    })
+    dry = lg.do_update(apply=False)
+    assert "update --auto on" in (dry.get("hint") or "")
+
+
+def test_output_polish_and_web_doctor_buttons(capsys, monkeypatch):
+    monkeypatch.setattr(lg, "which", lambda name: True)
+    lg.print_monitor({
+        "host": "h", "os": "os", "kernel": "k", "time": "now",
+        "load": {"load1": 0.123456789, "load5": 0.2, "load15": 0.3, "cpus": 2},
+        "memory": {"used_percent": 1, "available": 1, "total": 2},
+        "disks": [],
+        "listening": [{"port": 22, "proto": "tcp", "process": "sshd"}],
+        "failed_services": [], "failed_services_note": None,
+        "ssh_failed_logins_24h": 0, "pending_updates": 0,
+    })
+    out = capsys.readouterr().out
+    assert "0.12/0.20/0.30" in out
+    assert "监听端口：" in out
+    assert "22/tcp" in out
+    lg.print_update({
+        "check": {
+            "pkg_manager": "apt-get", "kernel_running": "k",
+            "pending_updates": 0, "security_updates": 0,
+            "pending_packages": [], "note": "",
+            "reboot": {"required": False, "detail": "不需要重启"},
+            "lock": {"locked": False, "detail": "无锁"},
+            "disk_root": {"free": None},
+            "auto_update": {"enabled": True, "detail": "已开启"},
+        },
+        "upgrade_all": False, "hint": None, "refused": False,
+        "blockers": [], "results": [], "applied": False,
+    })
+    out = capsys.readouterr().out
+    assert "无需重启" in out
+    assert "不需要：不需要重启" not in out
+    lg.print_service({"action": "status", "applied": False, "results": [],
+                      "status": {"systemd": False, "note": "未运行",
+                                 "units": [{"unit": "tuxmend-web.service",
+                                            "installed": False, "enabled": None,
+                                            "active": None}]}})
+    out = capsys.readouterr().out
+    assert "enabled=None" not in out
+    html = lg._web_render_home(
+        {"level": "yellow", "score": 80, "audit_score": 68, "grade": "B",
+         "conclusion": "x", "counts": {"green": 1, "yellow": 1, "red": 0},
+         "checks": [{"level": "yellow", "name": "系统更新",
+                     "detail": "3 个待更新", "fix_cmd": "sudo tuxmend update --apply"},
+                    {"level": "yellow", "name": "SSH 安全",
+                     "detail": "密码登录", "fix_cmd": "edit sshd_config"}],
+         "time": "now"},
+        {"host": "h", "os": "os", "kernel": "k", "load": {},
+         "memory": {"used_percent": 1, "available": 1, "total": 2}, "disks": []},
+        [],
+    )
+    assert "综合健康分" in html
+    assert "安全审计分" in html
+    assert 'data-action="update"' in html
+    assert "edit sshd_config" in html
