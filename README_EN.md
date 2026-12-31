@@ -9,9 +9,9 @@
 
 You just got a VPS, and the next step is a pile of half-remembered commands. **tuxmend shows you what is actually wrong, then tells you what to run next.**
 
-It is a single Python 3 script with no third-party packages. Use it to inspect a new box, review updates, DNS, disks, and listening ports, open a read-only local dashboard, or check several machines you already own over SSH.
+It is a single Python 3 script with no third-party packages. Use it to inspect a new box, review updates, DNS, disks, and listening ports, open a local operations panel with two-step confirmation, or check several machines you already own over SSH.
 
-> The project used to be called tuxguard. After install the command is `tuxmend`; the script file is still `linux_guardian.py`. Current version: **0.4.1**. Repository: <https://github.com/vplkos/tuxmend>.
+> The project used to be called tuxguard. After install the command is `tuxmend`; the script file is still `linux_guardian.py`. Current version: **0.5.0**. Repository: <https://github.com/vplkos/tuxmend>.
 
 ## Quick Start
 
@@ -34,7 +34,7 @@ tuxmend doctor
 
 ## What it looks like
 
-**Read-only web panel** (`tuxmend web`): health summary, memory/disk, and each finding with a command you can copy.
+**Web operations panel** (`tuxmend web`): two-step confirmation by default, or `--readonly` for a view-only mode. The screenshot below is from the earlier read-only UI.
 
 ![tuxmend read-only web panel](docs/web-panel.svg)
 
@@ -73,12 +73,15 @@ Every subcommand accepts `--json` except `web`, which starts the dashboard inste
 | `update` | Show pending/security updates, reboot state, locks, and free disk. `--apply` installs security updates only, refuses unsafe conditions, and **never reboots** | `--apply` `--json` |
 | `dns` | Test resolvers and flag the Tailscale / `100.64.0.0/10` DNS trap | `--apply` `--servers` `--json` |
 | `disk` | Capacity, inodes, journals, package caches, Docker usage, large directories, SMART. Reports only | `--json` |
-| `doctor` | One-shot red/yellow/green checkup with copyable next commands | `--json` |
-| `web` | Read-only dashboard, default `127.0.0.1:8765`, token required | `--host` `--port` `--token` |
+| `doctor` | One-shot red/yellow/green checkup with copyable next commands | `--json` `--notify` |
+| `logins` | Successful login sources and SSH brute-force detection, read-only | `--json` |
+| `startup` | Enabled-service inventory and disable suggestions; core units cannot be disabled | `disable` / `enable`, `--apply` `--json` |
+| `notify` | Alert delivery over Webhook / Telegram / WeCom | `show` / `set` / `test` |
+| `web` | Local operations panel, default `127.0.0.1:8765` + token; `--readonly` restores view-only mode | `--host` `--port` `--token` `--readonly` `--show-token` |
 | `fleet` | Check machines you own over SSH keys | `list` / `add` / `remove` / `check`, `--name` `--host` `--user` `--port` `--identity` `--config` `--json` |
 | `ports` | Inspect local listeners; optionally scan a host you own | `--scan` `--ports` `--i-own-it` `--json` |
 | `sg` | Cloud security-group walkthrough. Without `--port`, prints general rules only | `--provider` `--port` `--proto` `--source` `--json` |
-| `optimize` | Reversible tuning for swappiness, somaxconn, BBR, and fstrim | `--apply` `--json` |
+| `optimize` | Reversible tuning for swappiness, somaxconn, BBR, and fstrim; `--restore` puts the saved values back | `--apply` `--restore` `--json` |
 | `service` | Optional systemd units: local dashboard + daily checkup | `install` / `status` / `uninstall`, `--apply` `--json` |
 | `uninstall` | Remove tuxmend-managed files, restore optimize changes, and list what is left untouched | `--apply` `--keep-config` `--json` |
 
@@ -150,13 +153,19 @@ sudo tuxmend dns --apply --servers 223.5.5.5,119.29.29.29
 
 ```bash
 tuxmend web
-tuxmend web --host 127.0.0.1 --port 8765 --token 'choose-your-own'
+sudo tuxmend web
+tuxmend web --readonly
+tuxmend web --show-token
 ```
 
 - Binds to `127.0.0.1:8765` by default. Use an SSH tunnel or a private network if you need to view it remotely.
-- **A token is always required.** If you omit `--token`, tuxmend generates one and prints the `?token=` URL once. Send it as the `X-Tuxmend-Token` header or as a query parameter.
-- The panel is read-only. Write methods are rejected.
-- The optional systemd unit starts the same local dashboard. Read the generated token from `journalctl -u tuxmend-web`.
+- **A token is always required.** If you omit `--token`, tuxmend reads or creates a local token file: `~/.config/tuxmend/web.token` for a normal user, `/var/lib/tuxmend/web.token` for root, mode `0600`. The token is never written into the systemd unit or process command line. `--show-token` prints the saved value.
+- By default this is an operations panel with two-step confirmation: preview the dry-run plan, then confirm before `--apply`. It can clean caches, install security updates, apply or restore optimize changes, disable or re-enable non-core startup units, and refresh fleet checks.
+- Every POST write checks same-origin Host/Origin and a CSRF token, so a malicious page in the local browser cannot trigger actions.
+- `--readonly` restores view-only mode: write APIs return 405 and action buttons are hidden.
+- A non-root session can preview plans; applying changes requires `sudo tuxmend web`.
+- Disabling SSH password login and resetting the firewall stay copy-paste guidance only. The panel will not lock you out with one click.
+- Panel writes are appended to a local audit log that the UI can display.
 
 ### `fleet`
 
@@ -215,7 +224,7 @@ sudo tuxmend service uninstall --apply
 ```
 
 - Optional. Manual `doctor` / `web` works without it.
-- Installs `tuxmend-web.service` (localhost only) and `tuxmend-doctor.timer` (daily checkup; see `journalctl -u tuxmend-doctor`).
+- Installs `tuxmend-web.service` (localhost only; token comes from `/var/lib/tuxmend/web.token`, not the unit file) and `tuxmend-doctor.timer` (daily checkup; see `journalctl -u tuxmend-doctor`).
 - Units set `NoNewPrivileges`, `ProtectSystem=full`, and `ProtectHome=read-only`.
 - Existing units that tuxmend does not manage, and symlink targets, are not overwritten or deleted.
 - The root service only starts from a root-owned, non-writable `/usr/local/bin/tuxmend` or `/usr/bin/tuxmend`.
@@ -232,6 +241,44 @@ sudo tuxmend uninstall --apply --keep-config
 - Leaves timestamped `.bak-*` files, packages installed by `init`, firewall/DNS/timezone changes, the git checkout, and other users' config directories.
 - Refuses to delete a binary without the tuxmend marker, or a unit/file that tuxmend does not manage.
 - `--keep-config` keeps `~/.config/tuxmend`.
+
+### `startup`
+
+```bash
+tuxmend startup
+tuxmend startup disable cups.service
+sudo tuxmend startup disable cups.service --apply
+sudo tuxmend startup enable cups.service --apply
+```
+
+- Lists systemd enabled services as protected / keep / optional.
+- Core units such as `ssh`, `sshd`, `networking`, `systemd-networkd`, `NetworkManager`, `ufw`, `firewalld`, and `systemd-journald` cannot be disabled.
+- Dry-run by default. Hosts without systemd get a clear message instead of a crash.
+
+### `logins`
+
+```bash
+tuxmend logins
+tuxmend doctor
+```
+
+- Reads `journalctl`, `/var/log/auth.log`, `/var/log/secure`, and `last` when they exist.
+- Summarizes successful login IPs, public IPs worth checking, and high-volume SSH failure sources. The same findings appear in `audit`, `doctor`, and the web panel.
+
+### `notify`
+
+```bash
+tuxmend notify set --webhook https://example.com/hook
+tuxmend notify set --telegram-token 123:ABC --telegram-chat 42
+tuxmend notify set --wecom-webhook https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...
+tuxmend notify test
+tuxmend doctor --notify
+tuxmend check --notify
+```
+
+- Uses only the standard library to send HTTPS POST requests. Config lives in `~/.config/tuxmend/notify.json` with mode `0600`.
+- `notify show` reports that a channel is configured and never prints secrets.
+- `doctor --notify` / `check --notify` send a summary when a red finding is present.
 
 ### Other read-only commands
 
@@ -250,7 +297,7 @@ tuxmend doctor --json
 - **Dry-run by default.** System-changing commands print a plan unless you pass `--apply`.
 - **Backup before edit.** `sshd_config`, `resolv.conf`, and optimize drop-in files are copied aside with a timestamp.
 - **Do not lock yourself out.** SSH password login is never turned off automatically. Host firewalls are enabled only after the detected SSH ports are allowed.
-- **The dashboard is not left open.** `web` binds to `127.0.0.1:8765` by default, always requires a token, and stays read-only.
+- **The dashboard is not left open.** `web` binds to `127.0.0.1:8765` by default and always requires a token. Writes need two-step confirmation; pass `--readonly` for a view-only panel.
 - **Updates never reboot the box.** `update --apply` installs security updates only.
 - **Standard library only.** Copy the script and run it with Python 3.
 
@@ -273,7 +320,10 @@ Read-only commands can run as a normal user. `--apply` for `init`, `clean`, `upd
 User caches often contain application data, and autoremove can remove packages you still need. Both stay manual.
 
 **Why does the dashboard return 401?**  
-That is expected without the token. Use the URL printed at startup, or pass `--token` yourself. Do not publish a tokenized URL.
+That is expected without the token. Use the URL printed at startup, or `tuxmend web --show-token`. Do not publish a tokenized URL.
+
+**Why does the panel say it needs root to apply a fix?**  
+A normal user can preview the plan. Run `sudo tuxmend web` when you actually want to apply changes.
 
 **Why won't Arch upgrade automatically?**  
 A sync without a full upgrade can brick a rolling release. `update --apply` refuses to run under pacman.
@@ -296,12 +346,12 @@ When the process is not root, `ss`/`ufw` is missing, or systemd is not running, 
 
 ## Roadmap
 
-- [ ] Alert delivery (Webhook / Telegram / WeCom)
-- [ ] Unusual login location detection
+- [x] Alert delivery (Webhook / Telegram / WeCom)
+- [x] Login source and SSH brute-force detection
 - [x] Updates / DNS / disk / doctor checkup
 - [x] Reversible optimize / optional systemd service / full uninstall
-- [ ] Boot-time service inventory and disable suggestions
-- [x] Read-only web panel
+- [x] Boot-time service inventory and disable suggestions
+- [x] Web panel (two-step confirmation by default, `--readonly` available)
 - [x] fleet / ports / sg
 
 ## License

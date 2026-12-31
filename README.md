@@ -10,9 +10,9 @@
 Windows 有电脑安全管家，Linux 没有——那就自己做一个。
 
 **买了 VPS 却不知道下一步干什么？`tuxmend doctor` 先把机器上平时看不见的问题摊开，并告诉你下一步敲什么。**
-一个零依赖 Python 脚本，从新机初始化、打补丁、DNS/磁盘/端口体检，到只读网页面板和多机巡检，不用背命令、不用到处抄教程。
+一个零依赖 Python 脚本，从新机初始化、打补丁、DNS/磁盘/端口体检，到带两步确认的安全操作面板和多机巡检，不用背命令、不用到处抄教程。
 
-> 原名 tuxguard，现改名 **tuxmend**。仓库：<https://github.com/vplkos/tuxmend>。安装后命令是 `tuxmend`，脚本文件仍是 `linux_guardian.py`。当前版本 **0.4.1**。
+> 原名 tuxguard，现改名 **tuxmend**。仓库：<https://github.com/vplkos/tuxmend>。安装后命令是 `tuxmend`，脚本文件仍是 `linux_guardian.py`。当前版本 **0.5.0**。
 
 ## 快速上手
 
@@ -35,7 +35,7 @@ tuxmend doctor
 
 ## 长啥样
 
-**Web 只读面板**（`tuxmend web`，浏览器里看体检结论、内存/磁盘、体检明细，每条问题带可复制的修复命令）：
+**Web 操作面板**（`tuxmend web`，默认带两步确认；也可 `--readonly` 退回只读。下图是早期只读界面示意）：
 
 ![tuxmend Web 只读面板](docs/web-panel.svg)
 
@@ -74,13 +74,16 @@ tuxmend doctor
 | `update` | 看待更新/安全更新/是否需重启/锁/磁盘；`--apply` 只装安全更新，安全门不过就拒绝，**永不自动重启** | `--apply` `--json` |
 | `dns` | DNS 体检：nameserver 实测、识别 100.64/10 内网 DNS 被 Tailscale 吞掉的坑 | `--apply` `--servers` `--json` |
 | `disk` | 磁盘体检：容量/inode/journal/apt/docker 占用/大目录/SMART，只报不删 | `--json` |
-| `doctor` | 一键体检：红黄绿结论 + 每条可复制修复命令 | `--json` |
-| `web` | 只读网页面板，默认 `127.0.0.1:8765`，必须带 token | `--host` `--port` `--token` |
+| `doctor` | 一键体检：红黄绿结论 + 每条可复制修复命令 | `--json` `--notify` |
+| `logins` | 登录来源与 SSH 暴破检测，只读 | `--json` |
+| `startup` | 开机自启服务清单与禁用建议；核心服务禁止禁用 | `disable`/`enable`，`--apply` `--json` |
+| `notify` | 告警推送：Webhook / Telegram / 企业微信 | `show`/`set`/`test` |
+| `web` | 安全可控操作面板，默认 `127.0.0.1:8765` + token；`--readonly` 退回只读 | `--host` `--port` `--token` `--readonly` `--show-token` |
 | `fleet` | 用 SSH 密钥批量巡检你自己的多台机器 | `list`/`add`/`remove`/`check`，`--name` `--host` `--user` `--port` `--identity` `--config` `--json` |
 | `ports` | 本机监听端口巡检；可选扫描自己机器的开放端口 | `--scan` `--ports` `--i-own-it` `--json` |
 | `sg` | 云安全组引导；不带 `--port` 时只打印通用原则 | `--provider` `--port` `--proto` `--source` `--json` |
-| `optimize` | 系统优化：swappiness / somaxconn / BBR / fstrim，只动可逆项 | `--apply` `--json` |
-| `service` | 可选 systemd 常驻：本机只读面板 + 每日体检 | `install`/`status`/`uninstall`，`--apply` `--json` |
+| `optimize` | 系统优化：swappiness / somaxconn / BBR / fstrim，只动可逆项；`--restore` 还原原值 | `--apply` `--restore` `--json` |
+| `service` | 可选 systemd 常驻：本机操作面板 + 每日体检 | `install`/`status`/`uninstall`，`--apply` `--json` |
 | `uninstall` | 完整卸载：停服务、还原优化、删本工具自己的文件，并写明哪些不动 | `--apply` `--keep-config` `--json` |
 
 ## 新机一条龙
@@ -149,17 +152,23 @@ sudo tuxmend dns --apply --servers 223.5.5.5,119.29.29.29
 - `systemd-resolved` 在跑时走 `resolvectl`；`resolv.conf` 是 NetworkManager 或其他软链时拒绝直改。
 - 改前备份，改后实测解析，失败自动回滚。
 
-### `web` — 只读面板
+### `web` — 安全可控操作面板
 
 ```bash
 tuxmend web
-tuxmend web --host 127.0.0.1 --port 8765 --token '自己设的口令'
+sudo tuxmend web
+tuxmend web --readonly
+tuxmend web --show-token
 ```
 
 - 默认只监听 `127.0.0.1:8765`，不直接暴露到公网；远程看请走 SSH 隧道或 Tailscale 等内网通道。
-- **始终需要 token**。不传 `--token` 时自动生成，并打印一次带 `?token=` 的地址。请求头用 `X-Tuxmend-Token`，或把 token 放在查询串里。
-- 只读：页面只展示体检、监控、巡检结果，写方法一律拒绝。
-- 若用 `service install` 装了常驻面板，启动时同样会生成 token，到 `journalctl -u tuxmend-web` 里看那一次打印的地址。
+- **始终需要 token**。未传 `--token` 时从本机 token 文件读取或自动生成：普通用户是 `~/.config/tuxmend/web.token`，root 是 `/var/lib/tuxmend/web.token`，权限 `0600`。token **不会**写进 systemd unit 或命令行。`--show-token` 可再查看。
+- 默认是带两步确认的操作面板：先预览 dry-run 计划，弹窗确认后才 `--apply`。可做清理、安全更新、优化/还原、非核心自启服务开关、多机巡检刷新。
+- 所有 POST 写接口都校验同源 Origin/Host 和 CSRF token，防止本机浏览器被恶意网页跨站触发。
+- `--readonly` 退回纯只读：写接口 405，页面隐藏操作按钮。
+- 非 root 可以预览，真正执行会提示改用 `sudo tuxmend web`。
+- SSH 关闭密码登录、防火墙重置等防锁死动作只给可复制命令，网页里不能一键执行。
+- 面板写操作会记到本机审计日志，页面可看最近记录。
 
 ### `fleet` — 多机巡检
 
@@ -218,7 +227,7 @@ sudo tuxmend service uninstall --apply
 ```
 
 - 不装完全没问题，手动跑 `doctor` / `web` 即可。
-- 装上后是 `tuxmend-web.service`（只绑 `127.0.0.1:8765`）和 `tuxmend-doctor.timer`（每天体检一次，结果看 `journalctl -u tuxmend-doctor`）。
+- 装上后是 `tuxmend-web.service`（只绑 `127.0.0.1:8765`，token 从 `/var/lib/tuxmend/web.token` 读取，不写进 unit）和 `tuxmend-doctor.timer`（每天体检一次，结果看 `journalctl -u tuxmend-doctor`）。
 - 单元带 `NoNewPrivileges` / `ProtectSystem=full` / `ProtectHome=read-only` 等硬化。
 - 已存在同名但非 tuxmend 管理的单元，或目标是符号链接，拒绝覆盖/删除。
 - 服务以 root 运行，只接受 root 拥有且路径安全的 `/usr/local/bin/tuxmend` 或 `/usr/bin/tuxmend`。
@@ -236,6 +245,44 @@ sudo tuxmend uninstall --apply --keep-config
 - 二进制里没有 tuxmend 标记、或单元/文件不是 tuxmend 管理的，拒绝删。
 - `--keep-config` 保留 `~/.config/tuxmend`。
 
+### `startup` — 开机自启
+
+```bash
+tuxmend startup
+tuxmend startup disable cups.service
+sudo tuxmend startup disable cups.service --apply
+sudo tuxmend startup enable cups.service --apply
+```
+
+- 列出 systemd enabled 服务，分成核心保护 / 建议保留 / 可考虑禁用。
+- `ssh`/`sshd`/`networking`/`systemd-networkd`/`NetworkManager`/`ufw`/`firewalld`/`systemd-journald` 等核心服务禁止禁用。
+- 默认 dry-run。非 systemd 环境只提示，不崩溃。
+
+### `logins` — 登录与暴破检测
+
+```bash
+tuxmend logins
+tuxmend doctor
+```
+
+- 只读读取 `journalctl`、`/var/log/auth.log`、`/var/log/secure`、`last`，缺哪个就跳过哪个。
+- 汇总成功登录 IP、需核对的公网 IP、高频 SSH 失败来源。结果也会出现在 `audit` / `doctor` 和 Web 面板。
+
+### `notify` — 告警推送
+
+```bash
+tuxmend notify set --webhook https://example.com/hook
+tuxmend notify set --telegram-token 123:ABC --telegram-chat 42
+tuxmend notify set --wecom-webhook https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...
+tuxmend notify test
+tuxmend doctor --notify
+tuxmend check --notify
+```
+
+- 只用标准库发 HTTPS POST。配置在 `~/.config/tuxmend/notify.json`，权限 `0600`。
+- `notify show` 只显示“已配置”，不回显密钥。日志里也不写 webhook/token。
+- `doctor --notify` / `check --notify` 在发现红灯时推送摘要。
+
 ### 其他只读命令
 
 ```bash
@@ -246,14 +293,14 @@ tuxmend disk
 tuxmend doctor --json
 ```
 
-`audit` 会读取 `sshd_config` 及其 `Include` 文件；非 root 读不到防火墙状态时标为“未知/需 sudo”，不会把 unknown 当成已经开启。
+`audit` 会读取 `sshd_config` 及其 `Include` 文件；非 root 读不到防火墙状态时标为“未知/需 sudo”，不会把 unknown 当成已经开启。没有 systemd 时，失败服务检查会标明跳过。
 
 ## 安全原则
 
 - **默认 dry-run**：会改系统的命令不加 `--apply` 只出计划，不动系统。
 - **改配置先备份**：动 `sshd_config`、`resolv.conf`、optimize 持久化文件前自动生成带时间戳备份。
 - **防锁死**：SSH 加固只给提示不自动改——先确认密钥能登录，再手动关密码登录。启用防火墙前必须先放行实际 SSH 端口。
-- **面板不裸奔**：`web` 默认绑 `127.0.0.1:8765`，始终要 token，并且只读。
+- **面板不裸奔**：`web` 默认绑 `127.0.0.1:8765`，始终要 token。默认可操作，但写动作必须两步确认；需要纯只读时加 `--readonly`。
 - **更新不擅自重启**：`update --apply` 只装安全更新，永不自动重启。
 - **零依赖**：只用 Python 3 标准库，拷过去就能跑。
 
@@ -276,7 +323,10 @@ tuxmend doctor --json
 用户缓存里常有应用数据，自动 `autoremove` 可能误卸软件。这两件事都留给你自己确认。
 
 **`web` 打开是 401？**  
-这是预期行为。用启动时打印的 token，或自己通过 `--token` 传入。不要把带 token 的链接发到公网。
+这是预期行为。用启动时打印的 token，或 `tuxmend web --show-token`。不要把带 token 的链接发到公网。
+
+**面板上点了修复却提示要 root？**  
+这是预期行为。普通用户只能预览计划，真正执行请 `sudo tuxmend web`。
 
 **Arch 为什么不帮我升级？**  
 滚动发行版只同步不升级会造成半升级。`update --apply` 在 pacman 上会直接拒绝。
@@ -299,12 +349,12 @@ SSH 密码登录不会被自动关掉。启用 ufw/firewalld 前会先放行探�
 
 ## 路线图
 
-- [ ] 告警推送（Webhook / Telegram / 企业微信）
-- [ ] 登录地异常检测、异地登录提醒
+- [x] 告警推送（Webhook / Telegram / 企业微信）
+- [x] 登录来源与 SSH 暴破检测
 - [x] 更新补丁 / DNS / 磁盘 / doctor 一键体检
 - [x] optimize 系统优化（可逆）/ service systemd 可选常驻 / uninstall 完整卸载
-- [ ] 开机自启服务清单与禁用建议
-- [x] Web 面板（只读）
+- [x] 开机自启服务清单与禁用建议
+- [x] Web 面板（默认两步确认的安全操作面板，支持 `--readonly`）
 - [x] fleet 多机管理 / ports 端口巡检与扫描 / sg 云安全组引导
 
 ## License

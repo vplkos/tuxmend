@@ -256,7 +256,7 @@ def test_web_loopback_requires_token_and_rejects_bad_token():
     import urllib.request
 
     s = lg.make_web_server("127.0.0.1", 0)
-    assert s.tuxmend_token and s.tuxmend_token_generated
+    assert s.tuxmend_token
     threading.Thread(target=s.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{s.server_address[1]}"
     try:
@@ -296,7 +296,7 @@ def test_web_non_ascii_token_and_readonly_methods():
             urllib.request.urlopen(post)
             assert False
         except urllib.error.HTTPError as e:
-            assert e.code == 405
+            assert e.code == 403
     finally:
         s.shutdown()
 
@@ -317,7 +317,8 @@ def test_web_html_escapes_untrusted_fields():
     assert "<script>alert(1)</script>" not in html
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
     assert "<img src=x>" not in html
-    assert "&lt;mnt&gt;" in html
+    assert "&lt;host&gt;" in html
+    assert "&lt;img src=x&gt;" in html
 
 
 def test_optimize_and_service_refuse_symlink(tmp_path, monkeypatch):
@@ -393,3 +394,181 @@ def test_parse_port_spec_rejects_oversize():
         assert False
     except ValueError as e:
         assert "2048" in str(e)
+
+
+def _web_headers(server, extra=None):
+    headers = {
+        "X-Tuxmend-Token": server.tuxmend_token,
+        "X-Tuxmend-CSRF": server.tuxmend_csrf,
+        "Origin": f"http://127.0.0.1:{server.server_address[1]}",
+        "Content-Type": "application/json",
+    }
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def test_web_readonly_rejects_post_and_csrf_origin(tmp_path):
+    import threading
+    import urllib.error
+    import urllib.request
+
+    s = lg.make_web_server("127.0.0.1", 0, token="t", readonly=True)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{s.server_address[1]}"
+    try:
+        req = urllib.request.Request(
+            base + "/api/preview", data=b'{"action":"clean"}', method="POST",
+            headers=_web_headers(s))
+        try:
+            urllib.request.urlopen(req)
+            assert False
+        except urllib.error.HTTPError as e:
+            assert e.code == 405
+    finally:
+        s.shutdown()
+
+    s = lg.make_web_server("127.0.0.1", 0, token="t")
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{s.server_address[1]}"
+    try:
+        no_csrf = urllib.request.Request(
+            base + "/api/preview", data=b'{"action":"clean"}', method="POST",
+            headers={"X-Tuxmend-Token": "t",
+                     "Origin": f"http://127.0.0.1:{s.server_address[1]}",
+                     "Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(no_csrf)
+            assert False
+        except urllib.error.HTTPError as e:
+            assert e.code == 403
+        bad_origin = urllib.request.Request(
+            base + "/api/preview", data=b'{"action":"clean"}', method="POST",
+            headers=_web_headers(s, {"Origin": "http://evil.example"}))
+        try:
+            urllib.request.urlopen(bad_origin)
+            assert False
+        except urllib.error.HTTPError as e:
+            assert e.code == 403
+        ok = urllib.request.Request(
+            base + "/api/preview", data=b'{"action":"clean"}', method="POST",
+            headers=_web_headers(s))
+        body = json_load(urllib.request.urlopen(ok).read())
+        assert body["confirm_id"] and body["action"] == "clean"
+        apply = urllib.request.Request(
+            base + "/api/apply",
+            data=('{"confirm_id":"%s"}' % body["confirm_id"]).encode(),
+            method="POST", headers=_web_headers(s))
+        try:
+            urllib.request.urlopen(apply)
+            # 非 root 应拒绝真正执行
+            if lg.os.geteuid() != 0:
+                assert False
+        except urllib.error.HTTPError as e:
+            if lg.os.geteuid() != 0:
+                assert e.code == 403
+    finally:
+        s.shutdown()
+
+
+def json_load(raw):
+    import json
+    return json.loads(raw.decode() if isinstance(raw, (bytes, bytearray)) else raw)
+
+
+def test_web_token_file_mode_and_show_token(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "web.token"
+    token, created, saved = lg.load_or_create_web_token(path=str(path))
+    assert created and token and saved == str(path)
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+    again, created2, _ = lg.load_or_create_web_token(path=str(path))
+    assert again == token and created2 is False
+    monkeypatch.setattr(lg, "web_token_path", lambda: path)
+    assert lg.main(["web", "--show-token"]) == 0
+    assert token in capsys.readouterr().out
+
+
+def test_startup_protects_core_units(monkeypatch):
+    monkeypatch.setattr(lg, "_systemd_running", lambda: True)
+    r = lg.do_startup("disable", "ssh", apply=True)
+    assert r["applied"] is False
+    assert "核心服务" in (r.get("error") or "")
+    r = lg.do_startup("disable", "systemd-journald.service", apply=False)
+    assert "核心服务" in (r.get("error") or "")
+    monkeypatch.setattr(lg, "_systemd_running", lambda: False)
+    report = lg.startup_report()
+    assert report["systemd"] is False and report["units"] == []
+    r = lg.do_startup("disable", "cups.service", apply=True)
+    assert "systemd" in (r.get("error") or "")
+
+
+def test_logins_parsers_and_bruteforce():
+    failed, success = {}, set()
+    blob = """
+Failed password for root from 8.8.8.8 port 22 ssh2
+Failed password for root from 8.8.8.8 port 22 ssh2
+Invalid user admin from 1.2.3.4 port 1234
+Accepted publickey for ubuntu from 9.9.9.9 port 22 ssh2
+"""
+    lg._parse_login_blob(blob, failed, success)
+    assert failed["8.8.8.8"] == 2
+    assert "9.9.9.9" in success
+    lg._parse_last_output("root pts/0 1.1.1.1 Thu Dec 31 10:00 still logged in\n", success)
+    assert "1.1.1.1" in success
+    report = {
+        "bruteforce": [{"ip": "8.8.8.8", "count": 12}],
+        "new_ips": ["9.9.9.9"],
+        "success_ips": ["9.9.9.9"],
+    }
+    checks = []
+    lg._doctor_from_logins(report, checks)
+    assert any(c["name"] == "SSH 暴破" and c["level"] == "red" for c in checks)
+
+
+def test_notify_payload_and_config_protection(tmp_path):
+    cfg_path = tmp_path / "notify.json"
+    lg.notify_save({
+        "webhook": "https://example.com/hook",
+        "wecom_webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+        "telegram_bot_token": "123456:ABC-DEF",
+        "telegram_chat_id": "42",
+    }, path=str(cfg_path))
+    assert oct(cfg_path.stat().st_mode & 0o777) == "0o600"
+    loaded = lg.notify_load(str(cfg_path))
+    payloads = lg.notify_payloads("hello", loaded)
+    kinds = {k for k, _u, _p in payloads}
+    assert kinds == {"webhook", "wecom", "telegram"}
+    wecom = next(p for k, _u, p in payloads if k == "wecom")
+    assert wecom["msgtype"] == "text" and wecom["text"]["content"] == "hello"
+    redacted = lg.notify_redact(loaded)
+    assert "example.com" not in str(redacted)
+    assert "ABC-DEF" not in str(redacted)
+    try:
+        lg.notify_save({"webhook": "http://example.com/hook"}, path=str(cfg_path))
+        assert False
+    except ValueError:
+        pass
+    link = tmp_path / "link.json"
+    link.symlink_to(cfg_path)
+    try:
+        lg.notify_load(str(link))
+        assert False
+    except ValueError:
+        pass
+
+
+def test_audit_log_roundtrip(tmp_path):
+    path = tmp_path / "web-audit.jsonl"
+    lg.append_audit_log("clean", "preview", True, "清理计划", path=str(path))
+    items = lg.read_audit_log(path=str(path))
+    assert items and items[-1]["action"] == "clean"
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+
+
+def test_cli_new_commands_help():
+    assert lg.main(["logins", "--json"]) == 0
+    assert lg.startup_report()["units"] is not None
+    try:
+        lg.main(["startup", "--help"])
+    except SystemExit as e:
+        assert e.code == 0
