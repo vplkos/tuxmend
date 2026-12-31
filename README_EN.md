@@ -91,6 +91,18 @@ sudo tuxmend web
 
 After install, the short alias `tmd` is also available, for example `tmd doctor`, `sudo tmd fix`, and `sudo tmd web`. `tuxmend --version` or `tmd --version` prints the installed version.
 
+### Uninstall
+
+Preview the plan first, then apply it. Uninstall stops and removes the systemd units, restores `optimize` changes, and deletes `/usr/local/bin/tuxmend`, the `tmd` symlink, and tuxmend data and config:
+
+```bash
+tmd uninstall
+sudo tmd uninstall --apply
+sudo tmd uninstall --apply --keep-config
+```
+
+`--keep-config` keeps `~/.config/tuxmend`.
+
 ## Recommended Workflow
 
 1. On a cloud VPS, start with `tuxmend sg`. When you are ready to open SSH, run `tuxmend sg --provider aws --port 22 --source <your-public-ip>` and confirm you can still connect from your own address.

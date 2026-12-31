@@ -1671,6 +1671,8 @@ def test_install_sh_creates_tmd_alias(tmp_path):
     assert alias.is_symlink()
     assert os.readlink(alias) == "tuxmend"
     assert "Alias: tmd -> tuxmend" in result.stdout
+    assert "卸载：sudo tmd uninstall --apply" in result.stdout
+    assert str(tuxmend) in result.stdout
     version = subprocess.run([str(alias), "--version"], capture_output=True, text=True)
     assert version.returncode == 0, version.stderr
     assert version.stdout.strip() == "0.6.1"

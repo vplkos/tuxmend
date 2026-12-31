@@ -327,9 +327,14 @@ if [ "${ALIAS_OK}" -eq 1 ]; then
     printf '%s\n' "  sudo tmd fix"
     printf '%s\n' "  sudo tmd web"
 fi
-if [ "${DEST}" = "/usr/local/bin/tuxmend" ]; then
-    printf '%s\n' "  sudo tuxmend uninstall --apply"
+if [ "${ALIAS_OK}" -eq 1 ]; then
+    printf '%s\n' "卸载：sudo tmd uninstall --apply"
 else
-    printf '%s\n' "  sudo tuxmend uninstall --apply"
-    printf '%s\n' "Note: uninstall removes /usr/local/bin/tuxmend. Delete ${DEST} yourself if this was a user or custom install."
+    printf '%s\n' "卸载：sudo tuxmend uninstall --apply"
+fi
+if [ "${DEST}" != "/usr/local/bin/tuxmend" ]; then
+    printf '%s\n' "Note: uninstall removes /usr/local/bin/tuxmend. This install is at ${DEST}; delete ${DEST} yourself."
+    if [ "${ALIAS_OK}" -eq 1 ]; then
+        printf '%s\n' "Also delete ${ALIAS} if it is still present."
+    fi
 fi

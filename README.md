@@ -91,6 +91,18 @@ sudo tuxmend web
 
 安装后同时提供简写命令 `tmd`，如 `tmd doctor`、`sudo tmd fix`、`sudo tmd web`。`tuxmend --version` 或 `tmd --version` 可确认当前版本。
 
+### 无损卸载
+
+先看计划，确认后再执行。卸载会停用并删除 systemd 单元、还原 `optimize` 改动，并移除 `/usr/local/bin/tuxmend`、`tmd` 简写链接，以及 tuxmend 自己的数据和配置：
+
+```bash
+tmd uninstall
+sudo tmd uninstall --apply
+sudo tmd uninstall --apply --keep-config
+```
+
+`--keep-config` 会保留 `~/.config/tuxmend`。
+
 ## 推荐工作流
 
 1. 云主机先跑 `tuxmend sg` 看安全组原则。准备放行 SSH 时，再用 `tuxmend sg --provider tencent --port 22 --source <你的公网IP>` 生成控制台步骤，并确认自己的 IP 仍能连上。
