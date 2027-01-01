@@ -7,7 +7,7 @@
     <a href="#security-design"><img src="https://img.shields.io/badge/dependencies-stdlib%20only-2ea44f" alt="Zero Dependencies" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" /></a>
     <a href="#supported-platforms"><img src="https://img.shields.io/badge/distros-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Arch-orange" alt="Distros" /></a>
-    <a href="https://github.com/vplkos/tuxmend"><img src="https://img.shields.io/badge/version-v0.7.0-informational" alt="v0.7.0" /></a>
+    <a href="https://github.com/vplkos/tuxmend"><img src="https://img.shields.io/badge/version-v0.8.0-informational" alt="v0.8.0" /></a>
   </p>
   <p><a href="README.md">Simplified Chinese</a> · English</p>
   <p>
@@ -20,7 +20,7 @@
   </p>
 </div>
 
-tuxmend is a single-file Python 3 tool for inspecting a Linux server, naming the next command to run, and applying repairs after confirmation. Bootstrap, security updates, DNS, disks, ports, a local operations panel, and multi-host checks live in one script. The command-line interface and web panel currently display Chinese labels.
+tuxmend is a single-file Python 3 tool for inspecting a Linux server, naming the next command to run, and applying repairs after confirmation. Bootstrap, security updates, DNS, disks, ports, network and certificate checks, a local operations panel, and multi-host checks live in one script. The command-line interface and web panel currently display Chinese labels.
 
 ## Core Capabilities
 
@@ -30,17 +30,18 @@ tuxmend is a single-file Python 3 tool for inspecting a Linux server, naming the
 | Dry-run and two-step confirmation | Commands that change the system print a plan unless you pass `--apply`. The web panel previews first, then asks you to confirm. |
 | Interactive terminal repair | `sudo tuxmend doctor -i` or `sudo tuxmend fix` walks remaining findings one by one. You can skip items. Each successful change refreshes the live score. |
 | Five-category web panel | `tuxmend web` binds to `127.0.0.1:8765` by default and groups work into Overview, Maintenance, Performance, Security, and Ops. |
-| Lockout guards | SSH hardening stays in dry-run until you apply it, and password login cannot be turned off unless a public key is already present. Host firewalls are enabled only after the detected SSH ports are allowed. |
+| Lockout guards | SSH hardening stays in dry-run until you apply it, and password login cannot be turned off unless a public key is already present. Host firewalls are enabled only after the detected SSH ports are allowed. Extra service ports need an explicit `init --allow-port`. |
+| Network and certificate checks | `tuxmend net check` runs a read-only network checkup. `tuxmend net domain` inspects DNS, TCP, TLS certificates, and HTTP status for a domain, IP, or HTTP(S) URL. |
 
 ## Visual Showcase
 
 **Web operations panel** (`tuxmend web`). Two-step confirmation is the default: preview the dry-run plan, then confirm. After a successful fix the scores and checklist refresh immediately. Pass `--readonly` for a view-only mode. The live tabs are labeled in Chinese.
 
-![tuxmend v0.7.0 security operations panel](docs/web-panel.svg)
+![tuxmend v0.8.0 security operations panel](docs/web-panel.svg)
 
 **Interactive terminal checkup.** Plain `tuxmend doctor` stays read-only. `sudo tuxmend doctor -i`, `sudo tmd doctor -i`, or `sudo tuxmend fix` lets you pick remaining items, skip some, and refresh the live score after each safe fix.
 
-![tuxmend doctor v0.7.0 interactive fix](docs/doctor.svg)
+![tuxmend doctor v0.8.0 interactive fix](docs/doctor.svg)
 
 The example host still uses default SSH port 22 with password login enabled. Fail2ban, automatic security updates, kernel network protection, nofile, and BBR are not yet in the recommended state. tuxmend lists those findings and leaves the decision on each item to you.
 
@@ -75,7 +76,7 @@ python3 linux_guardian.py doctor
 sudo install -m 755 linux_guardian.py /usr/local/bin/tuxmend
 ```
 
-The installer honors `TUXMEND_REF` (default `main`; pin a tag or commit such as `v0.7.0`), `TUXMEND_INSTALL_DIR`, and an optional `TUXMEND_SHA256`. When a root install lands in `/usr/local/bin` or `/usr/bin` and systemd is running, an interactive session asks whether to add the optional systemd service (default no). Scripted installs can pass `--with-service` / `--no-service`, or `TUXMEND_SERVICE=yes` / `TUXMEND_SERVICE=no`.
+The installer honors `TUXMEND_REF` (default `main`; pin a tag or commit such as `v0.8.0`), `TUXMEND_INSTALL_DIR`, and an optional `TUXMEND_SHA256`. When a root install lands in `/usr/local/bin` or `/usr/bin` and systemd is running, an interactive session asks whether to add the optional systemd service (default no). Scripted installs can pass `--with-service` / `--no-service`, or `TUXMEND_SERVICE=yes` / `TUXMEND_SERVICE=no`.
 
 Then follow these three steps:
 
@@ -106,9 +107,9 @@ sudo tmd uninstall --apply --keep-config
 ## Recommended Workflow
 
 1. On a cloud VPS, start with `tuxmend sg`. When you are ready to open SSH, run `tuxmend sg --provider aws --port 22 --source <your-public-ip>` and confirm you can still connect from your own address.
-2. Run `tuxmend init`, review the plan, then `sudo tuxmend init --apply`. On Debian/Ubuntu and RHEL-family systems this refreshes package indexes on apt, installs security updates, installs baseline tools, sets timezone and NTP, and enables the host firewall after the SSH port is confirmed.
+2. Run `tuxmend init`, review the plan, then `sudo tuxmend init --apply`. On Debian/Ubuntu and RHEL-family systems this refreshes package indexes on apt, installs security updates, installs baseline tools, sets timezone and NTP, and enables the host firewall after the SSH port is confirmed. Open a service port explicitly with `--allow-port 443/tcp`.
 3. On Arch, upgrade yourself with `pacman -Syu`. Neither `init` nor `update --apply` upgrades a rolling release.
-4. Check `tuxmend dns`, `tuxmend disk`, and `tuxmend ports`, then run `tuxmend doctor` for the overall picture.
+4. Check `tuxmend dns`, `tuxmend disk`, `tuxmend ports`, and `tuxmend net check`, then run `tuxmend doctor` for the overall picture. Use `tuxmend net domain example.com` for DNS, TLS, and HTTP status.
 5. To act on findings, use `sudo tuxmend doctor -i` or `sudo tuxmend web`. Add `tuxmend fleet` once you have more than one machine.
 
 Append a daily report at 09:00:
@@ -130,13 +131,14 @@ Commands that change the system stay in dry-run mode until you add `--apply`. Re
 
 | Command | What it does | Common flags |
 |---|---|---|
-| `init` | New-machine plan: refresh packages, run the `update` safety gate, install baseline tools, set timezone/NTP, open SSH on the host firewall, and remind you to harden SSH | `--apply` `--json` |
+| `init` | New-machine plan: refresh packages, run the `update` safety gate, install baseline tools, set timezone/NTP, open SSH on the host firewall, and remind you to harden SSH | `--apply` `--allow-port` `--json` |
 | `clean` | Estimate reclaimable space, then clear package-manager caches and, when `journalctl` is present, vacuum journals older than 7 days. If Docker is available, also preview dangling images and build cache | `--apply` `--docker` `--json` |
 | `monitor` | Load, memory, disks, listening ports, failed services, SSH login failures, pending updates | `--json` |
 | `audit` | Score SSH root/password login, firewall, fail2ban, automatic updates, and disk pressure | `--json` |
 | `check` | `monitor` + `audit`. Can send a summary when a red finding is present | `--json` `--notify` |
 | `update` | Show pending packages, security updates, reboot state, locks, and free disk. Default `--apply` installs security updates only; `--all` upgrades everything. Can toggle automatic security updates. Never reboots | `--apply` `--all` `--auto on/off` `--json` |
 | `dns` | Test resolvers and flag the Tailscale / `100.64.0.0/10` DNS trap | `--apply` `--servers` `--json` |
+| `net` | Read-only network diagnostics. `check` covers routes, gateways, public TCP, DNS, HTTPS, and local listeners. `domain` checks resolution, TCP, certificates, and HTTP status for a domain, IP, or URL | `check` / `domain`, `--ports` `--port` `--timeout` `--warn-days` `--i-own-it` `--json` |
 | `disk` | Capacity, inodes, journals, package caches, Docker usage, large directories, SMART. Reports only | `--json` |
 | `doctor` | One-shot red/yellow/green checkup with copyable next commands. `-i` starts interactive item-by-item repair | `--json` `--notify` `-i`/`--interactive` |
 | `fix` | Interactive item-by-item repair, same as `doctor -i`. Exits on a non-TTY. With `--json`, prints the checkup report | `--json` |
@@ -199,7 +201,8 @@ tuxmend doctor --json
 
 ```bash
 tuxmend init
-sudo tuxmend init --apply
+tuxmend init --allow-port 443/tcp --allow-port 53/udp
+sudo tuxmend init --allow-port 443/tcp --apply
 ```
 
 - Debian/Ubuntu: `apt-get update`, then the `tuxmend update --apply` safety gate, then `curl wget vim htop git ufw fail2ban unattended-upgrades`.
@@ -207,6 +210,7 @@ sudo tuxmend init --apply
 - Arch: no automatic `pacman -Syu`. The plan tells you to upgrade and install packages yourself so you do not create a partial upgrade.
 - Sets the timezone to `Asia/Shanghai` and enables NTP. Both steps use `timedatectl` and stop with an error if systemd is not running.
 - On apt systems the firewall step still runs even if `ufw` was not installed yet; after packages land, tuxmend opens the detected SSH ports and then enables the firewall. dnf/yum does the same with firewalld. If the SSH port cannot be confirmed, the firewall is left alone.
+- `--allow-port PORT/PROTO` can be repeated, for example `443/tcp` or `53/udp`. Other listening ports are listed as candidates and are not opened automatically. If enable fails, tuxmend rolls back the rules it just added.
 - SSH hardening only backs up `sshd_config`. Password login is never disabled automatically.
 
 #### `update`
@@ -219,7 +223,7 @@ sudo tuxmend update --apply
 - Read-only mode reports pending updates, security updates, the package list, reboot state, package-manager locks, free space on `/` and `/boot`, and automatic-update status.
 - `--apply` requires root, enough free disk, and no package manager already running.
 - The default is security updates only. A full system upgrade needs explicit `--all` and warns that services may restart briefly.
-- apt: uses `unattended-upgrade` when it is installed and configured safely; otherwise falls back to noninteractive `apt-get` with `DEBIAN_FRONTEND=noninteractive` and `--force-confdef --force-confold`. Automatic reboot still causes a refusal.
+- apt: the default security path refreshes indexes, then uses the system `python3-apt` bindings to commit only candidate versions from this distro's security origins. `--all` runs a noninteractive `apt-get upgrade` with `DEBIAN_FRONTEND=noninteractive` and `--force-confdef --force-confold`. Automatic reboot still causes a refusal.
 - dnf/yum: `upgrade --security -y` by default; `--all` runs a full `upgrade -y`.
 - `tuxmend update --auto on/off` toggles periodic security updates (`unattended-upgrades` / `dnf-automatic` / a systemd timer) and stays in dry-run until `--apply`. dnf/yum needs systemd. On apt, the toggle cannot be enabled if `unattended-upgrades` is missing and systemd is not running.
 - pacman: never upgraded automatically. Run `pacman -Syu` yourself.
@@ -369,6 +373,21 @@ tuxmend ports --scan 1.2.3.4 --ports 22,80,443 --i-own-it
 - Local mode uses `ss` and highlights services bound to all interfaces or a public address. If `ss` is missing, the report says so instead of claiming nothing is listening.
 - `--scan` also requires `--i-own-it`. A single scan is capped at 2048 ports.
 - Scan only hosts you own or are authorized to test.
+
+#### `net`
+
+```bash
+tuxmend net check
+tuxmend net check --ports 22,80,443
+tuxmend net domain example.com
+tuxmend net domain https://example.com --warn-days 21
+```
+
+- `tuxmend net` with no subcommand is the same as `net check`. The command is read-only and does not change routing, DNS, or the firewall.
+- `check` inspects default routes, gateways, public TCP reachability, system resolvers, a few HTTPS targets, and local listeners. `--ports` selects the local TCP ports to verify.
+- `domain` accepts up to 10 targets: a domain, an IP, or an `http`/`https` URL. HTTPS defaults to port 443 and HTTP to port 80.
+- `--warn-days` defaults to 30 and cannot be lower than 7. It applies to HTTPS only. Remaining certificate lifetime below that value is yellow; under 7 days or a failed validation is red.
+- Private addresses, localhost, and non-standard ports require `--i-own-it`. `--timeout` is the budget for the whole batch and must be between 0.5 and 15 seconds.
 
 #### `sg`
 
