@@ -20,7 +20,7 @@
   </p>
 </div>
 
-tuxmend 是一个单文件 Python 3 工具，用来体检 Linux 服务器、给出可执行的下一步，并在确认后完成修复。新机初始化、安全更新、DNS、磁盘、端口、本机操作面板和多机巡检都在同一个脚本里。命令行界面目前为中文。
+tuxmend 是一个单文件 Python 3 工具，用来体检 Linux 服务器、给出可执行的下一步，并在确认后完成修复。新机初始化、安全更新、DNS、磁盘、端口、网络与域名证书诊断、本机操作面板和多机巡检都在同一个脚本里。命令行界面目前为中文。
 
 ## 核心能力
 
@@ -30,7 +30,8 @@ tuxmend 是一个单文件 Python 3 工具，用来体检 Linux 服务器、给�
 | 默认 Dry-Run 与两步确认 | 会改系统的命令不加 `--apply` 只出计划。Web 面板先预览，再二次确认执行。 |
 | 交互式终端修复 | `sudo tuxmend doctor -i` 或 `sudo tuxmend fix` 按编号逐项处理，可跳过，修完立刻刷新状态。 |
 | 五分类 Web 控制面板 | `tuxmend web` 默认监听 `127.0.0.1:8765`，按体检与概览 / 系统维护 / 性能与基础 / 安全防护 / 运维扩展组织操作。 |
-| 防锁死安全边界 | SSH 加固默认 dry-run，关密码登录前必须已有公钥；启用防火墙前必须先放行探测到的 SSH 端口。 |
+| 防锁死安全边界 | SSH 加固默认 dry-run，关密码登录前必须已有公钥；启用防火墙前必须先放行探测到的 SSH 端口。业务端口需用 `init --allow-port` 显式放行。 |
+| 网络与证书诊断 | `tuxmend net check` 做只读网络体检；`tuxmend net domain` 检查域名、IP 或 HTTP(S) URL 的解析、TCP、TLS 证书和 HTTP 状态。 |
 
 ## 界面预览
 
@@ -106,9 +107,9 @@ sudo tmd uninstall --apply --keep-config
 ## 推荐工作流
 
 1. 云主机先跑 `tuxmend sg` 看安全组原则。准备放行 SSH 时，再用 `tuxmend sg --provider tencent --port 22 --source <你的公网IP>` 生成控制台步骤，并确认自己的 IP 仍能连上。
-2. `tuxmend init` 查看初始化计划，确认后执行 `sudo tuxmend init --apply`。Debian/Ubuntu 和 RHEL 系会刷新软件源（apt）、安装安全更新、装基础工具、设置时区和 NTP，并在确认 SSH 端口后启用防火墙。
+2. `tuxmend init` 查看初始化计划，确认后执行 `sudo tuxmend init --apply`。Debian/Ubuntu 和 RHEL 系会刷新软件源（apt）、安装安全更新、装基础工具、设置时区和 NTP，并在确认 SSH 端口后启用防火墙。网站等业务端口用 `--allow-port 443/tcp` 显式放行。
 3. Arch 请自行执行 `pacman -Syu`。`init` 和 `update --apply` 都不会替你升级滚动发行版。
-4. 用 `tuxmend dns`、`tuxmend disk`、`tuxmend ports` 做专项检查，再用 `tuxmend doctor` 看总评。
+4. 用 `tuxmend dns`、`tuxmend disk`、`tuxmend ports`、`tuxmend net check` 做专项检查，再用 `tuxmend doctor` 看总评。域名和证书用 `tuxmend net domain example.com`。
 5. 需要动手时运行 `sudo tuxmend doctor -i`，或打开 `sudo tuxmend web`。机器多了再用 `tuxmend fleet`。
 
 每天 9 点把报告追加到日志：
@@ -130,13 +131,14 @@ sudo tmd uninstall --apply --keep-config
 
 | 命令 | 作用 | 常用参数 |
 |---|---|---|
-| `init` | 新机初始化计划：更新软件源、走 `update` 安全门、装基础工具、时区、NTP、防火墙放行 SSH、SSH 加固提示 | `--apply` `--json` |
+| `init` | 新机初始化计划：更新软件源、走 `update` 安全门、装基础工具、时区、NTP、防火墙放行 SSH、SSH 加固提示 | `--apply` `--allow-port` `--json` |
 | `clean` | 清理包管理器缓存，并在有 `journalctl` 时把日志 vacuum 到 7 天；先估算可回收空间。有 Docker 时额外预览悬空镜像和构建缓存 | `--apply` `--docker` `--json` |
 | `monitor` | 监控快照：负载、内存、磁盘、监听端口、失败服务、SSH 登录失败次数、待更新包 | `--json` |
 | `audit` | 安全巡检评分：SSH root/密码登录、防火墙、fail2ban、自动更新、磁盘水位 | `--json` |
 | `check` | `monitor` + `audit`；发现红灯时可推送摘要 | `--json` `--notify` |
 | `update` | 看待更新包清单、安全更新、是否需重启/锁/磁盘；默认只装安全补丁，`--all` 才做全部系统更新；可开关自动安全更新。永不自动重启 | `--apply` `--all` `--auto on/off` `--json` |
 | `dns` | DNS 体检：nameserver 实测、识别 `100.64.0.0/10` 内网 DNS 被 Tailscale 吞掉的情况 | `--apply` `--servers` `--json` |
+| `net` | 只读网络诊断。`check` 看路由、网关、公网连通、DNS、HTTPS 和本机监听；`domain` 查域名/IP/URL 的解析、TCP、证书和 HTTP 状态 | `check`/`domain`，`--ports` `--port` `--timeout` `--warn-days` `--i-own-it` `--json` |
 | `disk` | 磁盘体检：容量/inode/journal/apt/docker 占用/大目录/SMART，只报不删 | `--json` |
 | `doctor` | 一键体检：红黄绿结论 + 每条可复制修复命令。`-i` 进入交互式逐项修复 | `--json` `--notify` `-i`/`--interactive` |
 | `fix` | 交互式逐项修复，等同 `doctor -i`。非交互终端会直接退出；加 `--json` 则只打印体检 JSON | `--json` |
@@ -197,7 +199,8 @@ tuxmend doctor --json
 
 ```bash
 tuxmend init
-sudo tuxmend init --apply
+tuxmend init --allow-port 443/tcp --allow-port 53/udp
+sudo tuxmend init --allow-port 443/tcp --apply
 ```
 
 - Debian/Ubuntu：`apt-get update`，再走 `tuxmend update --apply` 安全门，然后安装 `curl wget vim htop git ufw fail2ban unattended-upgrades`。
@@ -205,6 +208,7 @@ sudo tuxmend init --apply
 - Arch：不自动 `pacman -Syu`，只提示你手动升级和装包。
 - 时区设为 `Asia/Shanghai`，并打开 NTP。这两步走 `timedatectl`，没有 systemd 时会失败并停在该步。
 - 防火墙：apt 系会在装完 `ufw` 后再放行实际 SSH 端口并启用；dnf/yum 系对 `firewalld` 做同样的事先放行。确认不了 SSH 端口就拒绝启用。
+- `--allow-port PORT/PROTO` 可重复，格式如 `443/tcp` 或 `53/udp`。未写出的监听端口只列为候选，不会自动放行。启用失败会回滚本次新增的放行规则。
 - SSH 加固只备份 `sshd_config`，不自动关密码登录。先确认密钥能登录，再自己改。
 
 #### `update`
@@ -217,7 +221,7 @@ sudo tuxmend update --apply
 - 默认只读：待更新数、安全更新数、待更新包清单、是否需重启、包管理锁、根分区和 `/boot` 剩余空间、自动安全更新状态。
 - `--apply` 安全门：必须 root、磁盘够用、没有包管理器在跑。
 - 默认只装安全补丁。全部系统更新必须显式 `--all`，并提示可能短暂重启服务。
-- apt：已装且配置安全时优先 `unattended-upgrade`；没装则走非交互 `apt-get`（`DEBIAN_FRONTEND=noninteractive`，并带 `--force-confdef --force-confold` 保留原配置）。配置了自动重启仍会拒绝。
+- apt：默认安全更新会先刷新索引，再用系统 `python3-apt` 只提交当前发行版安全源里的候选版本。`--all` 才走非交互 `apt-get upgrade`（`DEBIAN_FRONTEND=noninteractive`，并带 `--force-confdef --force-confold` 保留原配置）。配置了自动重启仍会拒绝。
 - dnf/yum：默认 `upgrade --security -y`；`--all` 才全量 `upgrade -y`。
 - `tuxmend update --auto on/off` 可开关定期自动安全补丁（`unattended-upgrades` / `dnf-automatic` / systemd timer），同样默认 dry-run。dnf/yum 需要 systemd；apt 在没装 `unattended-upgrades` 且没有 systemd 时无法开启。
 - Arch/pacman：永不自动升级，只提示你手动 `pacman -Syu`。
@@ -372,6 +376,21 @@ tuxmend ports --scan 1.2.3.4 --ports 22,80,443 --i-own-it
 - 本机部分看 `ss` 监听地址，标出绑在 `0.0.0.0` / 公网 IP 上的服务。缺少 `ss` 时会明确说查不到，而不是假装没有监听。
 - `--scan` 必须同时加 `--i-own-it`。单次最多 2048 个端口。
 - 只扫自己拥有或已获授权的机器。
+
+#### `net`
+
+```bash
+tuxmend net check
+tuxmend net check --ports 22,80,443
+tuxmend net domain example.com
+tuxmend net domain https://example.com --warn-days 21
+```
+
+- `tuxmend net` 不带子命令时等同 `net check`。全程只读，不改路由、DNS 或防火墙。
+- `check` 检查默认路由、网关、公网 TCP、系统解析、若干 HTTPS 目标和本机监听。`--ports` 可指定要核对的本机 TCP 端口。
+- `domain` 一次最多 10 个目标，接受域名、IP 或 `http`/`https` URL。默认 HTTPS 443、HTTP 80。
+- `--warn-days` 默认 30，最少 7，只对 HTTPS 生效。证书剩余天数低于该值标黄，低于 7 天或校验失败标红。
+- 非公网地址、localhost 或非标准端口必须加 `--i-own-it`。`--timeout` 是整批预算，范围 0.5 到 15 秒。
 
 #### `sg`
 

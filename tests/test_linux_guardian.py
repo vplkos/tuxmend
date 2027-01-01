@@ -342,7 +342,8 @@ def test_optimize_and_service_refuse_symlink(tmp_path, monkeypatch):
     installed = lg.do_service("install", apply=True, unit_dir=str(unit_dir),
                               command=["/usr/local/bin/tuxmend"])
     assert installed["applied"] is False
-    assert "符号链接" in (installed.get("error") or "")
+    error = installed.get("error") or ""
+    assert "不是普通单元文件" in error and "拒绝操作" in error
     assert victim.read_text(encoding="utf-8") == "do-not-touch\n"
 
 
@@ -679,6 +680,7 @@ def test_mirror_set_rewrites_deb822_main_only(tmp_path, monkeypatch):
 
 def test_update_noninteractive_and_all_gate(monkeypatch):
     captured = []
+    installed = []
 
     def fake_run(cmd, timeout=15):
         captured.append(list(cmd))
@@ -686,33 +688,44 @@ def test_update_noninteractive_and_all_gate(monkeypatch):
             return 0, 'Unattended-Upgrade::Automatic-Reboot "false";', ""
         return 0, "", ""
 
+    def fake_update_check(inspect_apt=True):
+        return {
+            "pkg_manager": "apt-get", "pending_updates": 2, "security_updates": 1,
+            "pending_packages": ["openssl", "bash"], "security_packages": ["openssl"],
+            "pending_packages_sample": ["openssl"], "note": "",
+            "reboot": {"required": False, "packages": [], "detail": "不需要重启"},
+            "kernel_running": "test", "lock": {"locked": False, "detail": "无锁"},
+            "disk_root": {"free": 10 * 1024 ** 3, "used_percent": 10, "total": 20, "path": "/"},
+            "disk_boot": None, "unattended_upgrade_installed": False,
+            "auto_update": {"enabled": False},
+        }
+
     monkeypatch.setattr(lg, "pkg_manager", lambda: "apt-get")
     monkeypatch.setattr(lg, "which", lambda name: False)
     monkeypatch.setattr(lg, "run", fake_run)
     monkeypatch.setattr(lg.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(lg, "update_check", lambda: {
-        "pkg_manager": "apt-get", "pending_updates": 2, "security_updates": 1,
-        "pending_packages": ["openssl", "bash"], "security_packages": ["openssl"],
-        "pending_packages_sample": ["openssl"], "note": "",
-        "reboot": {"required": False, "packages": [], "detail": "不需要重启"},
-        "kernel_running": "test", "lock": {"locked": False, "detail": "无锁"},
-        "disk_root": {"free": 10 * 1024 ** 3, "used_percent": 10, "total": 20, "path": "/"},
-        "disk_boot": None, "unattended_upgrade_installed": False,
-        "auto_update": {"enabled": False},
-    })
-    monkeypatch.setattr(lg, "_apt_security_packages", lambda: ["openssl"])
+    monkeypatch.setattr(lg, "_package_write_error", lambda: None)
+    monkeypatch.setattr(lg, "update_check", fake_update_check)
+    monkeypatch.setattr(lg, "_apt_lists_uninitialized", lambda: False)
+    monkeypatch.setattr(lg, "_apt_security_policy",
+                        lambda require_periodic_off=False: ("Ubuntu", "noble", {"Ubuntu"},
+                                                            "需逐版本验证来源和依赖，改用受限 APT 事务"))
+    monkeypatch.setattr(lg, "_apt_install_security",
+                        lambda policy: installed.append(policy) or {"openssl": "3.0.2"})
     monkeypatch.setattr(lg, "reboot_required_info", lambda pm=None: {
         "required": False, "packages": [], "detail": "不需要重启"})
     r = lg.do_update(apply=True, upgrade_all=False)
     assert r["applied"] is True
+    assert installed and installed[0][0] == "Ubuntu"
     joined = [" ".join(c) for c in captured]
-    assert any("DEBIAN_FRONTEND=noninteractive" in x for x in joined)
-    assert any("--force-confdef" in x and "--force-confold" in x for x in joined)
-    assert any("install --only-upgrade openssl" in x for x in joined)
+    assert any("DEBIAN_FRONTEND=noninteractive" in x and "apt-get update" in x for x in joined)
+    assert not any(x.endswith(" upgrade") or " apt-get -y " in x for x in joined)
     captured.clear()
     r = lg.do_update(apply=True, upgrade_all=True)
     assert r["applied"] is True and r["upgrade_all"] is True
     joined = [" ".join(c) for c in captured]
+    assert any("DEBIAN_FRONTEND=noninteractive" in x for x in joined)
+    assert any("--force-confdef" in x and "--force-confold" in x for x in joined)
     assert any(x.endswith("upgrade") or " apt-get -y " in x for x in joined)
     monkeypatch.setattr(lg.os, "geteuid", lambda: 1000)
     denied = lg.do_update(apply=True, upgrade_all=True)
@@ -917,7 +930,7 @@ def test_cli_060_help_and_dry_run(capsys):
         lg.main(["mirror", "--help"])
     except SystemExit as e:
         assert e.code == 0
-    assert lg.VERSION == "0.7.0"
+    assert lg.VERSION == "0.8.0"
 
 
 def test_optimize_preview_survives_unreadable_root_state(tmp_path, monkeypatch):
@@ -968,8 +981,8 @@ def test_empty_apt_lists_not_all_clear(monkeypatch):
     monkeypatch.setattr(lg, "pkg_manager", lambda: "apt-get")
     monkeypatch.setattr(lg, "_apt_lists_uninitialized", lambda: True)
     assert lg.pending_updates() is None
-    pending, security, pkgs = lg._apt_pending()
-    assert pending is None and security is None and pkgs == []
+    pending, security, pkgs, security_pkgs = lg._apt_pending()
+    assert pending is None and security is None and pkgs == [] and security_pkgs == []
     check = lg.update_check()
     assert check["apt_lists_ready"] is False
     assert "软件源索引为空" in (check.get("note") or "")
@@ -1679,7 +1692,7 @@ def test_install_sh_creates_tmd_alias(tmp_path):
     assert str(tuxmend) in result.stdout
     version = subprocess.run([str(alias), "--version"], capture_output=True, text=True)
     assert version.returncode == 0, version.stderr
-    assert version.stdout.strip() == "0.7.0"
+    assert version.stdout.strip() == "0.8.0"
 
 
 def test_install_sh_skips_unrelated_tmd(tmp_path):
@@ -2289,3 +2302,169 @@ def test_web_ssh_form_labels_and_empty_keys():
     assert "当前用户还没有配置公钥" in lg._WEB_JS
     assert "/api/ssh/status?user=" in lg._WEB_JS
     assert "gap:14px" in html.replace(" ", "")
+
+
+def _expect_value_error(fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except ValueError:
+        return
+    raise AssertionError("expected ValueError")
+
+
+def _sample_der_cert(tmp_path):
+    import subprocess
+
+    key = tmp_path / "key.pem"
+    cert = tmp_path / "cert.pem"
+    der = tmp_path / "cert.der"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "ed25519", "-keyout", str(key),
+         "-out", str(cert), "-days", "2", "-nodes", "-subj", "/CN=example.com"],
+        check=True, capture_output=True)
+    subprocess.run(
+        ["openssl", "x509", "-in", str(cert), "-outform", "DER", "-out", str(der)],
+        check=True, capture_output=True)
+    return der.read_bytes()
+
+
+def _stub_ssh_listen(monkeypatch):
+    monkeypatch.setattr(lg, "_ss_listening", lambda deadline=None: ([{
+        "proto": "tcp", "addr": "0.0.0.0", "port": 22, "process": "sshd",
+        "pids": [1], "exposure": "public", "service": "ssh",
+        "risk_level": None, "risk": None,
+    }], None))
+    monkeypatch.setattr(lg, "_ssh_socket_info", lambda deadline=None: {
+        "active": True, "runtime": [22], "listen": [22]})
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+
+
+def test_normalize_domain_and_net_target():
+    assert lg.normalize_domain("Example.COM.") == ("example.com", "example.com", None, None)
+    assert lg.normalize_domain("https://Example.COM/path") == (
+        "example.com", "example.com", None, "https")
+    assert lg.normalize_domain("https://example.com:8443")[2] == 8443
+    assert lg.normalize_domain("8.8.8.8") == ("8.8.8.8", "8.8.8.8", None, None)
+    host, name, port, scheme = lg.normalize_domain("[2001:db8::1]:443")
+    assert name == "2001:db8::1" and port == 443 and scheme is None
+    _expect_value_error(lg.normalize_domain, "")
+    _expect_value_error(lg.normalize_domain, "exa mple.com")
+    _expect_value_error(lg.normalize_domain, "ftp://example.com")
+    _expect_value_error(lg.normalize_domain, "user@example.com")
+    _expect_value_error(lg.normalize_domain, "intranet")
+
+    target = lg._net_target("example.com")
+    assert target == {"domain": "example.com", "ascii": "example.com",
+                      "scheme": "https", "port": 443}
+    assert lg._net_target("http://example.com")["port"] == 80
+    assert lg._net_target("example.com", port=80)["scheme"] == "http"
+    _expect_value_error(lg._net_target, "localhost")
+    _expect_value_error(lg._net_target, "127.0.0.1")
+    _expect_value_error(lg._net_target, "example.com", 8443)
+    owned = lg._net_target("localhost", i_own_it=True)
+    assert owned["ascii"] == "localhost" and owned["port"] == 443
+    _expect_value_error(lg._net_target, "https://example.com:443", 80)
+
+
+def test_der_cert_validity(tmp_path):
+    der = _sample_der_cert(tmp_path)
+    before, after = lg._der_cert_validity(der)
+    assert before < after
+    assert after - before >= 24 * 3600
+    _expect_value_error(lg._der_cert_validity, der[:-4])
+    _expect_value_error(lg._der_cert_validity, der + b"\x00")
+    _expect_value_error(lg._der_cert_validity, b"not-a-cert")
+
+
+def test_domain_check_offline(monkeypatch):
+    monkeypatch.setattr(lg, "_hosts_override", lambda name, path="/etc/hosts": [])
+    monkeypatch.setattr(lg, "_resolve_split", lambda name, port=443, timeout=3: {
+        "v4": ["1.1.1.1"], "v6": [], "ms": 1, "error": None})
+    monkeypatch.setattr(lg, "_domain_endpoint", lambda target, ip, deadline: {
+        "tcp": {"ok": True, "error": None, "ms": 2, "ip": ip},
+        "tls": {"ip": ip, "ok": True, "verified": True, "verify_error": None,
+                "tls_version": "TLSv1.3", "not_before": 0, "not_after": 2 ** 31,
+                "days_left": 90, "expired": False, "http_status": 200, "issuer": "Test CA"},
+        "http": {"ip": ip, "status": 200, "ok": True},
+    })
+    report = lg.domain_check("example.com", timeout=1)
+    assert report["ascii"] == "example.com"
+    assert report["scheme"] == "https" and report["port"] == 443
+    assert report["level"] in ("green", "yellow")
+    assert any(item["item"] == "解析" for item in report["findings"])
+    assert report["tcp"] and report["tcp"][0]["ok"] is True
+
+
+def test_init_allow_port_parsing_and_rollback(monkeypatch):
+    _stub_ssh_listen(monkeypatch)
+    rules, _candidates = lg._init_firewall_rules(["443/tcp", "53/udp", "443/tcp"])
+    assert rules == ["22/tcp", "443/tcp", "53/udp"]
+    _expect_value_error(lg._init_firewall_rules, ["443"])
+    _expect_value_error(lg._init_firewall_rules, ["0/tcp"])
+    _expect_value_error(lg._init_firewall_rules, ["65536/tcp"])
+    _expect_value_error(lg._init_firewall_rules, ["443/icmp"])
+
+    dry = lg.do_init(apply=False, allow_ports=["443/tcp"])
+    firewall = next(step for step in dry["steps"] if step["cmd"] in ("UFW_SSH", "FIREWALLD_SSH"))
+    assert "443/tcp" in firewall["rules"]
+    assert dry["applied"] is False
+
+    calls = []
+
+    def fake_fw_run(cmd):
+        calls.append(list(cmd))
+        if cmd[:2] == ["ufw", "status"]:
+            return "Status: inactive\n"
+        if cmd[:3] == ["ufw", "show", "added"]:
+            added = [item[2] for item in calls if item[:2] == ["ufw", "allow"]]
+            return "\n".join(f"ufw allow {rule}" for rule in added)
+        if cmd[:2] == ["ufw", "allow"]:
+            return "Rule added"
+        if cmd[:3] == ["ufw", "--force", "enable"]:
+            raise ValueError("ufw enable failed")
+        if cmd[:3] == ["ufw", "--force", "disable"]:
+            return "Firewall stopped"
+        if cmd[:4] == ["ufw", "--force", "delete", "allow"]:
+            return "Rule deleted"
+        raise AssertionError(cmd)
+
+    monkeypatch.setattr(lg, "_fw_run", fake_fw_run)
+    code, output = lg._enable_init_firewall("UFW_SSH", ["22/tcp", "443/tcp"])
+    assert code == 1
+    assert "ufw enable failed" in output
+    assert ["ufw", "--force", "disable"] in calls
+    assert ["ufw", "--force", "delete", "allow", "22/tcp"] in calls
+    assert ["ufw", "--force", "delete", "allow", "443/tcp"] in calls
+
+
+def test_net_cli_help_and_dry_run(capsys, monkeypatch):
+    for argv in (["net", "--help"], ["net", "check", "--help"],
+                 ["net", "domain", "--help"], ["init", "--help"]):
+        try:
+            lg.main(argv)
+        except SystemExit as exc:
+            assert exc.code == 0
+        out = capsys.readouterr().out
+        assert out
+
+    help_init = None
+    try:
+        lg.main(["init", "--help"])
+    except SystemExit:
+        help_init = capsys.readouterr().out
+    assert "--allow-port" in (help_init or "")
+
+    monkeypatch.setattr(lg, "net_check", lambda *args, **kwargs: {
+        "level": "green", "findings": [], "time": "now", "conclusion": "ok"})
+    assert lg.main(["net", "check"]) == 0
+    assert lg.main(["net"]) == 0
+
+    monkeypatch.setattr(lg, "_domain_batch", lambda targets, deadline, i_own_it=False,
+                        warn_days=30: [{
+                            "domain": targets[0]["domain"], "ascii": targets[0]["ascii"],
+                            "scheme": targets[0]["scheme"], "port": targets[0]["port"],
+                            "level": "green", "findings": [],
+                        }])
+    assert lg.main(["net", "domain", "example.com"]) == 0
+    out = capsys.readouterr().out
+    assert "example.com" in out
